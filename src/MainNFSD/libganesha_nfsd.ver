@@ -40,6 +40,8 @@
   connection_manager__drain_and_disconnect_local;
   convert_ipv6_to_ipv4;
   create_log_facility;
+  dec_nfs4_state_ref;
+  dec_nlm_state_ref;
   decode_fsid;
   def_pnfs_ds_ops;
   default_mutex_attr;
