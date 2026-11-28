@@ -45,9 +45,9 @@
 #include <include/rados/librgw.h>
 #include <include/rados/rgw_file.h>
 
-#if (!GSH_CHECK_VERSION(1, 2, 1, LIBRGW_FILE_VER_MAJOR, LIBRGW_FILE_VER_MINOR, \
+#if (!GSH_CHECK_VERSION(1, 4, 1, LIBRGW_FILE_VER_MAJOR, LIBRGW_FILE_VER_MINOR, \
 			LIBRGW_FILE_VER_EXTRA))
-#error rados/rgw_file.h version unsupported (require >= 1.2.1)
+#error rados/rgw_file.h version unsupported (require >= 1.4.1)
 #endif
 
 /**
@@ -84,27 +84,62 @@ struct rgw_export {
 };
 
 /**
- * The RGW FSAL internal handle
+ * A native librgw open.  The handle holds the v3 global open;  each
+ * NFSv4 open state holds its own.
+ *
+ * fd is librgw's open record.  NULL means librgw was never opened for
+ * this.  The global fd, once set, stays valid for the handle's
+ * lifetime:  librgw finalizes and re-establishes the session behind it.
+ * Only release clears it.
+ *
+ * openflags is Ganesha's view:  the access and deny granted, used for
+ * share accounting and status2.  FSAL close() sets the global's to
+ * FSAL_O_CLOSED and leaves fd alone.
+ */
+struct rgw_open {
+	rgw_open_fd fd;
+	fsal_openflags_t openflags;
+};
+
+/**
+ * The RGW FSAL internal object handle
  */
 
 struct rgw_handle {
 	struct fsal_obj_handle handle; /*< The public handle */
 	struct rgw_file_handle *rgw_fh; /*< RGW-internal file handle */
-	/* XXXX remove ptr to up-ops--we can always follow export! */
 	const struct fsal_up_vector *up_ops; /*< Upcall operations */
 	struct rgw_export *export; /*< The first export this handle
 					 *< belongs to */
 	struct fsal_share share;
-	fsal_openflags_t openflags;
+	struct rgw_open global; /*< the v3 global open */
 };
 
 /**
- * RGW "file descriptor"
+ * The RGW FSAL open state record
  */
+
 struct rgw_open_state {
-	struct state_t gsh_open;
-	fsal_openflags_t openflags;
+	/** state MUST be first to use default free_state */
+	struct state_t state;
+	struct rgw_open open; /*< SHARE, NLM_SHARE, 9P_FID:  this state's own
+			       *< open;  DELEG will hold its own as well,
+			       *< since a delegation outlives its open */
+	struct rgw_open_state *related; /*< LOCK:  the open state it was
+					 *< created under, ref held */
 };
+
+/* The open an I/O on (handle, state) uses.  No state:  the global. */
+static inline struct rgw_open *rgw_open_of(struct rgw_handle *handle,
+					   struct state_t *state)
+{
+	struct rgw_open_state *os;
+
+	if (state == NULL)
+		return &handle->global;
+	os = container_of(state, struct rgw_open_state, state);
+	return (os->related != NULL) ? &os->related->open : &os->open;
+}
 
 /**
  * The attributes this FSAL can interpret or supply.

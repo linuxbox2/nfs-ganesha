@@ -36,6 +36,7 @@
 #include "internal.h"
 #include "nfs_exports.h"
 #include "FSAL/fsal_commonlib.h"
+#include "sal_functions.h"
 
 /**
  * @brief Release an object
@@ -299,6 +300,165 @@ int rgw_fsal_dirent_cmp(struct fsal_obj_handle *parent, const char *name1,
  * @return FSAL status.
  */
 
+static inline uint32_t fsal2rgw_createmode(enum fsal_create_mode createmode)
+{
+	uint32_t rgw_cmode = RGW_CREATEMODE_NONE;
+	switch ((uint32_t) createmode) {
+	case FSAL_UNCHECKED:
+		rgw_cmode = RGW_CREATEMODE_UNCHECKED;
+		break;
+	case FSAL_GUARDED:
+		rgw_cmode = RGW_CREATEMODE_GUARDED;
+		break;
+	case FSAL_EXCLUSIVE:
+		rgw_cmode = RGW_CREATEMODE_EXCLUSIVE;
+		break;
+	case FSAL_EXCLUSIVE_41:
+	case FSAL_EXCLUSIVE_9P:
+		rgw_cmode = RGW_CREATEMODE_EXCLUSIVE41;
+		break;
+	};
+
+	return rgw_cmode;
+}
+
+/* the attributes librgw sets, as a stat and its RGW_SETATTR_* mask.
+ * Size is the caller's:  setattr2 truncates, a create passes it to
+ * rgw_open2.  A mode is converted as given;  the caller applies the
+ * umask */
+static fsal_status_t fsal2rgw_attrs(const struct fsal_attrlist *attrs,
+				    struct stat *st, uint32_t *mask)
+{
+	struct timespec now;
+
+	if (FSAL_TEST_MASK(attrs->valid_mask,
+			   ATTR_ATIME_SERVER | ATTR_MTIME_SERVER) &&
+	    clock_gettime(CLOCK_REALTIME, &now) != 0) {
+		LogDebug(COMPONENT_FSAL, "clock_gettime returned %s (%d)",
+			 strerror(errno), errno);
+		return posix2fsal_status(errno);
+	}
+
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_MODE)) {
+		*mask |= RGW_SETATTR_MODE;
+		st->st_mode = fsal2unix_mode(attrs->mode);
+	}
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_OWNER)) {
+		*mask |= RGW_SETATTR_UID;
+		st->st_uid = attrs->owner;
+	}
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_GROUP)) {
+		*mask |= RGW_SETATTR_GID;
+		st->st_gid = attrs->group;
+	}
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_ATIME)) {
+		*mask |= RGW_SETATTR_ATIME;
+		st->st_atim = attrs->atime;
+	}
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_ATIME_SERVER)) {
+		*mask |= RGW_SETATTR_ATIME;
+		st->st_atim = now;
+	}
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_MTIME)) {
+		*mask |= RGW_SETATTR_MTIME;
+		st->st_mtim = attrs->mtime;
+	}
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_MTIME_SERVER)) {
+		*mask |= RGW_SETATTR_MTIME;
+		st->st_mtim = now;
+	}
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_CTIME)) {
+		*mask |= RGW_SETATTR_CTIME;
+		st->st_ctim = attrs->ctime;
+	}
+
+	return fsalstat(ERR_FSAL_NO_ERROR, 0);
+}
+
+/* a create's attributes:  the settable ones, with the umask applied to
+ * a mode (0600 when none is given), the caller's credentials as owner
+ * and group unless given, and a size */
+static fsal_status_t fsal2rgw_create_attrs(const struct fsal_attrlist *attrs,
+					   struct stat *st, uint32_t *mask)
+{
+	fsal_status_t status;
+
+	st->st_mode = 0600;
+	st->st_uid = op_ctx->creds.caller_uid;
+	st->st_gid = op_ctx->creds.caller_gid;
+	*mask = RGW_SETATTR_MODE | RGW_SETATTR_UID | RGW_SETATTR_GID;
+
+	if (attrs == NULL)
+		return fsalstat(ERR_FSAL_NO_ERROR, 0);
+
+	if (attrs->valid_mask & ~RGW_SETTABLE_ATTRIBUTES) {
+		LogDebug(COMPONENT_FSAL,
+			 "bad mask %" PRIx64 " not settable %" PRIx64,
+			 attrs->valid_mask,
+			 attrs->valid_mask & ~RGW_SETTABLE_ATTRIBUTES);
+		return fsalstat(ERR_FSAL_INVAL, 0);
+	}
+
+	status = fsal2rgw_attrs(attrs, st, mask);
+	if (FSAL_IS_ERROR(status))
+		return status;
+
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_MODE))
+		st->st_mode &= ~op_ctx->fsal_export->exp_ops.fs_umask(
+			op_ctx->fsal_export);
+	if (FSAL_TEST_MASK(attrs->valid_mask, ATTR_SIZE)) {
+		*mask |= RGW_SETATTR_SIZE;
+		st->st_size = attrs->filesize;
+	}
+
+	return fsalstat(ERR_FSAL_NO_ERROR, 0);
+}
+
+/* the writer tag librgw keeps for a v3 write session (rgw_call_ctx):
+ * the NFSv4 client's clientid, else the client's address.  0, which
+ * librgw takes as the same writer as any other, when the request
+ * carries neither */
+static uint64_t rgw_client_tag(void)
+{
+	uint64_t h = 14695981039346656037ULL; /* FNV-1a */
+	const char *p;
+
+	if (op_ctx->clientid != NULL && *op_ctx->clientid != 0)
+		return *op_ctx->clientid;
+	if (op_ctx->client == NULL)
+		return 0;
+	for (p = op_ctx->client->hostaddr_str; *p != '\0'; ++p) {
+		h ^= (unsigned char)*p;
+		h *= 1099511628211ULL;
+	}
+	return h ? h : 1;
+}
+
+/* the file's global open, for i/o with no state (NFSv3, an anonymous
+ * stateid).  v3 has no open, so the first such i/o takes it;  librgw
+ * returns the same fd to every V3 open, and it stays valid while the
+ * handle holds its rgw_fh */
+static int rgw_global_fd(struct rgw_export *export, struct rgw_handle *handle,
+			 int posix_flags, rgw_open_fd *fd)
+{
+	int rc = 0;
+
+	PTHREAD_RWLOCK_rdlock(&handle->handle.obj_lock);
+	*fd = handle->global.fd;
+	PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
+	if (*fd != NULL)
+		return 0;
+
+	PTHREAD_RWLOCK_wrlock(&handle->handle.obj_lock);
+	if (handle->global.fd == NULL)
+		rc = rgw_open2(export->rgw_fs, handle->rgw_fh,
+			       &handle->global.fd, NULL, posix_flags,
+			       RGW_OPEN_FLAG_V3);
+	*fd = handle->global.fd;
+	PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
+	return rc;
+}
+
 static fsal_status_t rgw_fsal_mkdir(struct fsal_obj_handle *dir_hdl,
 				    const char *name,
 				    struct fsal_attrlist *attrs_in,
@@ -480,64 +640,9 @@ fsal_status_t rgw_fsal_setattr2(struct fsal_obj_handle *obj_hdl, bool bypass,
 		}
 	}
 
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MODE)) {
-		mask |= RGW_SETATTR_MODE;
-		st.st_mode = fsal2unix_mode(attrib_set->mode);
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_OWNER)) {
-		mask |= RGW_SETATTR_UID;
-		st.st_uid = attrib_set->owner;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_GROUP)) {
-		mask |= RGW_SETATTR_GID;
-		st.st_gid = attrib_set->group;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ATIME)) {
-		mask |= RGW_SETATTR_ATIME;
-		st.st_atim = attrib_set->atime;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ATIME_SERVER)) {
-		mask |= RGW_SETATTR_ATIME;
-		struct timespec timestamp;
-
-		rc = clock_gettime(CLOCK_REALTIME, &timestamp);
-		if (rc != 0) {
-			LogDebug(COMPONENT_FSAL,
-				 "clock_gettime returned %s (%d)",
-				 strerror(-rc), -rc);
-			status = rgw2fsal_error(rc);
-			goto out;
-		}
-		st.st_atim = timestamp;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MTIME)) {
-		mask |= RGW_SETATTR_MTIME;
-		st.st_mtim = attrib_set->mtime;
-	}
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MTIME_SERVER)) {
-		mask |= RGW_SETATTR_MTIME;
-		struct timespec timestamp;
-
-		rc = clock_gettime(CLOCK_REALTIME, &timestamp);
-		if (rc != 0) {
-			LogDebug(COMPONENT_FSAL,
-				 "clock_gettime returned %s (%d)",
-				 strerror(-rc), -rc);
-			status = rgw2fsal_error(rc);
-			goto out;
-		}
-		st.st_mtim = timestamp;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_CTIME)) {
-		mask |= RGW_SETATTR_CTIME;
-		st.st_ctim = attrib_set->ctime;
-	}
+	status = fsal2rgw_attrs(attrib_set, &st, &mask);
+	if (FSAL_IS_ERROR(status))
+		goto out;
 
 	rc = rgw_setattr(export->rgw_fs, handle->rgw_fh, &st, mask,
 			 RGW_SETATTR_FLAG_NONE);
@@ -637,11 +742,15 @@ static fsal_status_t rgw_fsal_unlink(
 	struct rgw_handle *dir =
 		container_of(dir_hdl, struct rgw_handle, handle);
 
+	/* a v3 write session on the file ends here:  discarded or
+	 * published by librgw's writer-tag rules */
+	struct rgw_call_ctx ctx = { .client_tag = rgw_client_tag() };
+
 	LogFullDebug(COMPONENT_FSAL, "%s enter dir_hdl %p obj_hdl %p name %s",
 		     __func__, dir_hdl, obj_hdl, name);
 
-	rc = rgw_unlink(export->rgw_fs, dir->rgw_fh, name,
-			RGW_UNLINK_FLAG_NONE);
+	rc = rgw_unlink2(export->rgw_fs, dir->rgw_fh, name, &ctx,
+			 RGW_UNLINK_FLAG_NONE);
 	if (rc < 0)
 		return rgw2fsal_error(rc);
 
@@ -734,7 +843,6 @@ fsal_status_t rgw_merge(struct fsal_obj_handle *orig_hdl,
  *
  * @return FSAL status.
  */
-
 fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 			     struct state_t *state, fsal_openflags_t openflags,
 			     enum fsal_create_mode createmode, const char *name,
@@ -746,184 +854,46 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 			     struct fsal_attrlist *parent_pre_attrs_out,
 			     struct fsal_attrlist *parent_post_attrs_out)
 {
-	int posix_flags = 0;
-	int rc;
-	mode_t unix_mode;
-	fsal_status_t status = { 0, 0 };
-	struct stat st;
-	bool truncated;
-	bool setattrs = attrib_set != NULL;
-	bool created = false;
-	struct fsal_attrlist verifier_attr;
-	struct rgw_open_state *open_state = NULL;
-	struct rgw_file_handle *rgw_fh;
-	struct rgw_handle *obj;
-
 	struct rgw_export *export =
 		container_of(op_ctx->fsal_export, struct rgw_export, export);
-
 	struct rgw_handle *handle =
 		container_of(obj_hdl, struct rgw_handle, handle);
+	/* the file:  obj_hdl, or the one created */
+	struct rgw_handle *obj = handle;
+	struct rgw_open_state *os =
+		state ? container_of(state, struct rgw_open_state, state)
+		      : NULL;
+	struct rgw_file_handle *rgw_fh = handle->rgw_fh;
+	const uint32_t oflags = state ? RGW_OPEN_FLAG_NONE : RGW_OPEN_FLAG_V3;
+	struct rgw_open_args args;
+	struct fsal_attrlist verifier_attr;
+	struct stat st_in, st;
+	fsal_status_t status = { 0, 0 };
+	rgw_open_fd fd = NULL;
+	bool created = false;
+	bool have_share = false;
+	int posix_flags = 0;
+	int rc;
 
-	LogFullDebug(COMPONENT_FSAL, "%s enter obj_hdl %p state %p", __func__,
-		     obj_hdl, open_state);
+	LogFullDebug(COMPONENT_FSAL, "%s enter obj_hdl %p state %p name %s",
+		     __func__, obj_hdl, state, name ? name : "<by-handle>");
 
-	if (state) {
-		open_state = (struct rgw_open_state *)state;
-	}
-
-	if (setattrs)
+	if (attrib_set)
 		LogAttrlist(COMPONENT_FSAL, NIV_FULL_DEBUG, "attrs ",
 			    attrib_set, false);
 
 	fsal2posix_openflags(openflags, &posix_flags);
 
-	truncated = (posix_flags & O_TRUNC) != 0;
+	memset(&args, 0, sizeof(args));
+	memset(&st_in, 0, sizeof(st_in));
+	memset(&st, 0, sizeof(st));
+	args.attrs_out = &st;
 
-	/* Now fixup attrs for verifier if exclusive create */
-	if (createmode >= FSAL_EXCLUSIVE) {
-		if (!setattrs) {
-			/* We need to use verifier_attr */
-			attrib_set = &verifier_attr;
-			memset(&verifier_attr, 0, sizeof(verifier_attr));
-		}
-
-		set_common_verifier(attrib_set, verifier, false);
-	}
-
-	if (!name) {
-		/* This is an open by handle */
-		if (state) {
-			/* Prepare to take the share reservation, but only if we
-			 * are called with a valid state (if state is NULL the
-			 * caller is a stateless create such as NFS v3 CREATE).
-			 */
-
-			status = check_share_conflict_and_update_locked(
-				obj_hdl, &handle->share, FSAL_O_CLOSED,
-				openflags, false);
-
-			if (FSAL_IS_ERROR(status))
-				return status;
-		} else {
-			/* RGW doesn't have a file descriptor/open abstraction,
-			 * and actually forbids concurrent opens;  This is
-			 * where more advanced FSALs would fall back to using
-			 * a "global" fd--what we always use;  We still need
-			 * to take the lock expected by ULP
-			 */
-#if 0
-			my_fd = &hdl->fd;
-#endif
-			PTHREAD_RWLOCK_wrlock(&obj_hdl->obj_lock);
-		}
-
-		rc = rgw_open(export->rgw_fs, handle->rgw_fh, posix_flags,
-			      (!state) ? RGW_OPEN_FLAG_V3 : RGW_OPEN_FLAG_NONE);
-
-		if (rc < 0) {
-			if (!state) {
-				/* Release the lock taken above, and return
-				 * since there is nothing to undo.
-				 */
-				PTHREAD_RWLOCK_unlock(&obj_hdl->obj_lock);
-				return rgw2fsal_error(rc);
-			} else {
-				/* Error - need to release the share */
-				goto undo_share;
-			}
-		}
-
-		if (state) {
-			open_state->openflags = FSAL_O_NFS_FLAGS(openflags);
-		} else {
-			handle->openflags = FSAL_O_NFS_FLAGS(openflags);
-		}
-
-		if (createmode >= FSAL_EXCLUSIVE || truncated) {
-			/* refresh attributes */
-			rc = rgw_getattr(export->rgw_fs, handle->rgw_fh, &st,
-					 RGW_GETATTR_FLAG_NONE);
-			if (rc < 0) {
-				status = rgw2fsal_error(rc);
-			} else {
-				LogFullDebug(COMPONENT_FSAL,
-					     "New size = %" PRIx64, st.st_size);
-				/* Now check verifier for exclusive, but not for
-				 * FSAL_EXCLUSIVE_9P.
-				 */
-				if (createmode >= FSAL_EXCLUSIVE &&
-				    createmode != FSAL_EXCLUSIVE_9P &&
-				    !obj_hdl->obj_ops->check_verifier(
-					    obj_hdl, verifier)) {
-					/* Verifier didn't match */
-					status = fsalstat(posix2fsal_error(
-								  EEXIST),
-							  EEXIST);
-				} else if (attrs_out) {
-					posix2fsal_attributes_all(&st,
-								  attrs_out);
-				}
-			}
-
-		} else if (attrs_out &&
-			   attrs_out->request_mask & ATTR_RDATTR_ERR) {
-			attrs_out->valid_mask = ATTR_RDATTR_ERR;
-		}
-
-		if (!state) {
-			/* If no state, release the lock taken above and return
-			 * status. If success, we haven't done any permission
-			 * check so ask the caller to do so.
-			 */
-			PTHREAD_RWLOCK_unlock(&obj_hdl->obj_lock);
-			*caller_perm_check = !FSAL_IS_ERROR(status);
-			return status;
-		}
-
-		if (!FSAL_IS_ERROR(status)) {
-			/* Return success. We haven't done any permission
-			 * check so ask the caller to do so.
-			 */
-			*caller_perm_check = true;
-			return status;
-		}
-
-		/* close on error */
-		(void)rgw_close(export->rgw_fs, handle->rgw_fh,
-				RGW_CLOSE_FLAG_NONE);
-
-undo_share:
-
-		/* Can only get here with state not NULL and an error */
-
-		/* On error we need to release our share reservation
-		 * and undo the update of the share counters.
-		 * This can block over an I/O operation.
-		 */
-		update_share_counters_locked(obj_hdl, &handle->share, openflags,
-					     FSAL_O_CLOSED);
-
-		return status;
-	} /* !name */
-
-	/* In this path where we are opening by name, we can't check share
-	 * reservation yet since we don't have an object_handle yet. If we
-	 * indeed create the object handle (there is no race with another
-	 * open by name), then there CAN NOT be a share conflict, otherwise
-	 * the share conflict will be resolved when the object handles are
-	 * merged.
-	 */
-
-	if (createmode == FSAL_NO_CREATE) {
-		/* Non creation case, librgw doesn't have open by name so we
-		 * have to do a lookup and then handle as an open by handle.
-		 */
+	if (name && createmode == FSAL_NO_CREATE) {
+		/* librgw has no open by name:  look it up, and open that */
 		struct fsal_obj_handle *temp = NULL;
 
-		/* We don't have open by name... */
 		status = obj_hdl->obj_ops->lookup(obj_hdl, name, &temp, NULL);
-
 		if (FSAL_IS_ERROR(status)) {
 			LogFullDebug(COMPONENT_FSAL, "lookup returned %s",
 				     fsal_err_txt(status));
@@ -931,224 +901,141 @@ undo_share:
 		}
 
 		if (temp->type != REGULAR_FILE) {
-			if (temp->type == DIRECTORY) {
-				/* Trying to open2 a directory */
-				status = fsalstat(ERR_FSAL_ISDIR, 0);
-			} else {
-				/* Trying to open2 any other non-regular file */
-				status = fsalstat(ERR_FSAL_SYMLINK, 0);
-			}
-
-			/* Release the object we found by lookup. */
+			status = (temp->type == DIRECTORY)
+					 ? fsalstat(ERR_FSAL_ISDIR, 0)
+					 : fsalstat(ERR_FSAL_SYMLINK, 0);
 			temp->obj_ops->release(temp);
 			LogFullDebug(COMPONENT_FSAL, "open2 returning %s",
 				     fsal_err_txt(status));
 			return status;
 		}
 
-		/* Now call ourselves without name and attributes to open. */
 		status = obj_hdl->obj_ops->open2(
 			temp, state, openflags, FSAL_NO_CREATE, NULL, NULL,
 			verifier, new_obj, attrs_out, caller_perm_check,
 			parent_pre_attrs_out, parent_post_attrs_out);
-
 		if (FSAL_IS_ERROR(status)) {
-			/* Release the object we found by lookup. */
 			temp->obj_ops->release(temp);
 			LogFullDebug(COMPONENT_FSAL, "open returned %s",
 				     fsal_err_txt(status));
 		}
-
 		return status;
 	}
 
-	/* Now add in O_CREAT and O_EXCL.
-	 * Even with FSAL_UNGUARDED we try exclusive create first so
-	 * we can safely set attributes.
-	 */
-	if (createmode != FSAL_NO_CREATE) {
-		posix_flags |= O_CREAT;
-
-		if (createmode >= FSAL_GUARDED || setattrs)
-			posix_flags |= O_EXCL;
-	}
-
-	if (setattrs && FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MODE)) {
-		unix_mode = fsal2unix_mode(attrib_set->mode) &
-			    ~op_ctx->fsal_export->exp_ops.fs_umask(
-				    op_ctx->fsal_export);
-		/* Don't set the mode if we later set the attributes */
-		FSAL_UNSET_MASK(attrib_set->valid_mask, ATTR_MODE);
-	} else {
-		/* Default to mode 0600 */
-		unix_mode = 0600;
-	}
-
-	memset(&st, 0, sizeof(struct stat)); /* XXX needed? */
-
-	st.st_uid = op_ctx->creds.caller_uid;
-	st.st_gid = op_ctx->creds.caller_gid;
-	st.st_mode = unix_mode;
-
-	uint32_t create_mask = RGW_SETATTR_UID | RGW_SETATTR_GID |
-			       RGW_SETATTR_MODE;
-
-	rc = rgw_create(export->rgw_fs, handle->rgw_fh, name, &st, create_mask,
-			&rgw_fh, posix_flags, RGW_CREATE_FLAG_NONE);
-	if (rc < 0) {
-		LogFullDebug(COMPONENT_FSAL, "Create %s failed with %s", name,
-			     strerror(-rc));
-	}
-
-	/* XXX won't get here, but maybe someday */
-	if (rc == -EEXIST && createmode == FSAL_UNCHECKED) {
-		/* We tried to create O_EXCL to set attributes and failed.
-		 * Remove O_EXCL and retry, also remember not to set attributes.
-		 * We still try O_CREAT again just in case file disappears out
-		 * from under us.
-		 */
-		posix_flags &= ~O_EXCL;
-		rc = rgw_create(export->rgw_fs, handle->rgw_fh, name, &st,
-				create_mask, &rgw_fh, posix_flags,
-				RGW_CREATE_FLAG_NONE);
-
-		if (rc < 0) {
-			LogFullDebug(COMPONENT_FSAL,
-				     "Non-exclusive Create %s failed with %s",
-				     name, strerror(-rc));
-		}
-	}
-
-	if (rc < 0) {
-		return rgw2fsal_error(rc);
-	}
-
-	/* Remember if we were responsible for creating the file.
-	 * Note that in an UNCHECKED retry we MIGHT have re-created the
-	 * file and won't remember that. Oh well, so in that rare case we
-	 * leak a partially created file if we have a subsequent error in here.
-	 * Since we were able to do the permission check even if we were not
-	 * creating the file, let the caller know the permission check has
-	 * already been done. Note it IS possible in the case of a race between
-	 * an UNCHECKED open and an external unlink, we did create the file.
-	 */
-	created = (posix_flags & O_EXCL) != 0;
-	*caller_perm_check = false;
-
-	(void)construct_handle(export, rgw_fh, &st, &obj);
-
-	/* Check if the opened file is not a regular file. */
-	if (posix2fsal_type(st.st_mode) == DIRECTORY) {
-		/* Trying to open2 a directory */
-		status = fsalstat(ERR_FSAL_ISDIR, 0);
-		goto fileerr;
-	}
-
-	if (posix2fsal_type(st.st_mode) != REGULAR_FILE) {
-		/* Trying to open2 any other non-regular file */
-		status = fsalstat(ERR_FSAL_SYMLINK, 0);
-		goto fileerr;
-	}
-
-	/* here FSAL_CEPH operates on its (for RGW non-existent) global
-	 * fd */
-#if 0
-	/* If we didn't have a state above, use the global fd. At this point,
-	 * since we just created the global fd, no one else can have a
-	 * reference to it, and thus we can mamnipulate unlocked which is
-	 * handy since we can then call setattr2 which WILL take the lock
-	 * without a double locking deadlock.
-	 */
-	if (my_fd == NULL) {
-		LogFullDebug(COMPONENT_FSAL, "Using global fd");
-		my_fd = &hdl->fd;
-		/* Need to LRU track global fd including incrementing
-		 * fsal_fd_global_counter.
-		 */
-		insert_fd_lru(&my_fd->fsal_fd);
-	}
-
-	my_fd->fd = fd;
-#endif
-	if (state) {
-		open_state->openflags = FSAL_O_NFS_FLAGS(openflags);
-	} else {
-		obj->openflags = FSAL_O_NFS_FLAGS(openflags);
-	}
-
-	*new_obj = &obj->handle;
-
-	rc = rgw_open(export->rgw_fs, rgw_fh, posix_flags,
-		      (!state) ? RGW_OPEN_FLAG_V3 : RGW_OPEN_FLAG_NONE);
-
-	if (rc < 0) {
-		goto fileerr;
-	}
-
-	if (created && setattrs && attrib_set->valid_mask != 0) {
-		/* Set attributes using our newly opened file descriptor as the
-		 * share_fd if there are any left to set (mode and truncate
-		 * have already been handled).
-		 *
-		 * Note that we only set the attributes if we were responsible
-		 * for creating the file.
-		 */
-		status = (*new_obj)->obj_ops->setattr2(*new_obj, false, state,
-						       attrib_set);
-
-		if (FSAL_IS_ERROR(status))
-			goto fileerr;
-
-		if (attrs_out != NULL) {
-			status = (*new_obj)->obj_ops->getattrs(*new_obj,
-							       attrs_out);
-			if (FSAL_IS_ERROR(status) &&
-			    (attrs_out->request_mask & ATTR_RDATTR_ERR) == 0) {
-				/* Get attributes failed and caller expected
-				 * to get the attributes. Otherwise continue
-				 * with attrs_out indicating ATTR_RDATTR_ERR.
-				 */
-				goto fileerr;
+	if (name) {
+		/* a create:  the disposition and every attribute go to
+		 * librgw, which applies them before the name is visible */
+		if (createmode >= FSAL_EXCLUSIVE) {
+			if (attrib_set == NULL) {
+				memset(&verifier_attr, 0,
+				       sizeof(verifier_attr));
+				attrib_set = &verifier_attr;
 			}
+			set_common_verifier(attrib_set, verifier, false);
 		}
-	} else if (attrs_out != NULL) {
-		/* Since we haven't set any attributes other than what was set
-		 * on create (if we even created), just use the stat results
-		 * we used to create the fsal_obj_handle.
-		 */
+		status = fsal2rgw_create_attrs(attrib_set, &st_in,
+					       &args.attr_mask);
+		if (FSAL_IS_ERROR(status))
+			return status;
+		args.attrs = &st_in;
+
+		rc = rgw_lookup(export->rgw_fs, handle->rgw_fh, name, &rgw_fh,
+				NULL, 0, RGW_LOOKUP_FLAG_CREATE);
+		if (rc < 0)
+			return rgw2fsal_error(rc);
+
+		/* UNCHECKED creates guarded first, so its attributes are set
+		 * only on a file it created */
+		args.createmode = (createmode == FSAL_UNCHECKED)
+					  ? RGW_CREATEMODE_GUARDED
+					  : fsal2rgw_createmode(createmode);
+	} else if (state) {
+		/* the share reservation, before the open */
+		status = check_share_conflict_and_update_locked(
+			obj_hdl, &handle->share, FSAL_O_CLOSED, openflags,
+			false);
+		if (FSAL_IS_ERROR(status))
+			return status;
+		have_share = true;
+	}
+
+	rc = rgw_open2(export->rgw_fs, rgw_fh, &fd, &args, posix_flags,
+		       oflags);
+	if (rc == 0 && name) {
+		created = true;
+	} else if (rc == -EEXIST && name) {
+		/* the name exists:  UNCHECKED opens it as it is;  an exclusive
+		 * create opens it if it is this create's retransmission */
+		bool open_existing = (createmode == FSAL_UNCHECKED);
+
+		if (createmode >= FSAL_EXCLUSIVE &&
+		    createmode != FSAL_EXCLUSIVE_9P &&
+		    rgw_getattr(export->rgw_fs, rgw_fh, &st,
+				RGW_GETATTR_FLAG_NONE) == 0 &&
+		    check_verifier_stat(&st, verifier, false))
+			open_existing = true;
+
+		if (open_existing) {
+			args.createmode = RGW_CREATEMODE_NONE;
+			args.attr_mask = 0;
+			args.attrs = NULL;
+			rc = rgw_open2(export->rgw_fs, rgw_fh, &fd, &args,
+				       posix_flags, oflags);
+		}
+	}
+	if (rc < 0) {
+		status = rgw2fsal_error(rc);
+		goto undo;
+	}
+
+	if (name) {
+		/* the lookup's reference becomes the new handle's */
+		(void)construct_handle(export, rgw_fh, &st, &obj);
+		*new_obj = &obj->handle;
+	} else if (createmode >= FSAL_EXCLUSIVE &&
+		   createmode != FSAL_EXCLUSIVE_9P &&
+		   !check_verifier_stat(&st, verifier, false)) {
+		/* by handle, an exclusive create's retransmission whose
+		 * verifier does not match */
+		status = fsalstat(posix2fsal_error(EEXIST), EEXIST);
+		if (state)
+			(void)rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+		goto undo;
+	}
+
+	if (state) {
+		os->open.fd = fd;
+		os->open.openflags = FSAL_O_NFS_FLAGS(openflags);
+		if (name) {
+			/* a new handle:  no reservation can conflict */
+			update_share_counters_locked(&obj->handle, &obj->share,
+						     FSAL_O_CLOSED, openflags);
+		}
+	} else {
+		/* the global open is shared and only ever upgraded */
+		PTHREAD_RWLOCK_wrlock(&obj->handle.obj_lock);
+		obj->global.fd = fd;
+		obj->global.openflags |= FSAL_O_NFS_FLAGS(openflags);
+		PTHREAD_RWLOCK_unlock(&obj->handle.obj_lock);
+	}
+
+	if (attrs_out)
 		posix2fsal_attributes_all(&st, attrs_out);
-	}
 
-	if (state != NULL) {
-		/* Prepare to take the share reservation, but only if we are
-		 * called with a valid state (if state is NULL the caller is
-		 * a stateless create such as NFS v3 CREATE).
-		 */
-
-		/* Take the share reservation now by updating the counters. */
-		update_share_counters_locked(*new_obj, &obj->share,
-					     FSAL_O_CLOSED, openflags);
-	}
-
-	return fsalstat(ERR_FSAL_NO_ERROR, 0);
-
-fileerr:
-
-	/* Close the file we just opened. */
-	(void)rgw_close(export->rgw_fs, obj->rgw_fh, RGW_CLOSE_FLAG_NONE);
-
-	if (created) {
-		/* Remove the file we just created */
-		(void)rgw_unlink(export->rgw_fs, obj->rgw_fh, name,
-				 RGW_UNLINK_FLAG_NONE);
-	}
-
-	/* Release the handle we just allocated. */
-	(*new_obj)->obj_ops->release(*new_obj);
-	*new_obj = NULL;
-
+	/* librgw checks no permission:  only a file this call created
+	 * needs none */
+	*caller_perm_check = !created;
 	return status;
-}
+
+undo:
+	if (have_share)
+		update_share_counters_locked(obj_hdl, &handle->share, openflags,
+					     FSAL_O_CLOSED);
+	if (name)
+		(void)rgw_fh_rele(export->rgw_fs, rgw_fh,
+				  RGW_FH_RELE_FLAG_NONE);
+	return status;
+} /* rgw_fsal_open2 */
 
 /**
  * @brief Return open status of a state.
@@ -1168,9 +1055,7 @@ fsal_openflags_t rgw_fsal_status2(struct fsal_obj_handle *obj_hdl,
 	struct rgw_handle *handle =
 		container_of(obj_hdl, struct rgw_handle, handle);
 
-	/* normal FSALs recover open state in "state" */
-
-	return handle->openflags;
+	return rgw_open_of(handle, state)->openflags;
 }
 
 /**
@@ -1193,67 +1078,49 @@ fsal_status_t rgw_fsal_reopen2(struct fsal_obj_handle *obj_hdl,
 			       struct state_t *state,
 			       fsal_openflags_t openflags)
 {
-	fsal_status_t status = { 0, 0 };
-	int posix_flags = 0;
-	fsal_openflags_t old_openflags;
-	struct rgw_open_state *open_state = NULL;
-
 	struct rgw_export *export =
 		container_of(op_ctx->fsal_export, struct rgw_export, export);
-
 	struct rgw_handle *handle =
 		container_of(obj_hdl, struct rgw_handle, handle);
+	struct rgw_open_state *os;
+	fsal_openflags_t old_openflags;
+	fsal_status_t status;
+	int posix_flags = 0;
+	int rc;
 
 	LogFullDebug(COMPONENT_FSAL, "%s enter obj_hdl %p state %p", __func__,
-		     obj_hdl, open_state);
+		     obj_hdl, state);
 
-	/* RGW fsal does not permit concurrent opens, so openflags
-	 * are recovered from handle */
-
-	if (state) {
-		/* a conceptual open state exists */
-		open_state = (struct rgw_open_state *)state;
-		LogFullDebug(COMPONENT_FSAL, "%s called w/open_state %p",
-			     __func__, open_state);
-	}
+	if (state == NULL)
+		return fsalstat(ERR_FSAL_INVAL, 0);
+	os = container_of(state, struct rgw_open_state, state);
 
 	fsal2posix_openflags(openflags, &posix_flags);
+	old_openflags = os->open.openflags;
 
-	old_openflags = handle->openflags;
-
-	/* We can conflict with old share, so go ahead and check now. If OK
-	 * set up the new share so we can drop the lock and not have a
-	 * conflicting share be asserted, updating the share counters.
-	 */
-	status = check_share_conflict_and_update_locked(obj_hdl, &handle->share,
-							old_openflags,
-							openflags, false);
-
+	/* the new share, taken before the mode changes and reverted if it
+	 * does not */
+	status = check_share_conflict_and_update_locked(
+		obj_hdl, &handle->share, old_openflags, openflags, false);
 	if (FSAL_IS_ERROR(status))
 		return status;
 
-	/* perform a provider open iff not already open */
-	if (true) {
-		/* XXX also, how do we know the ULP tracks opens?
-		 * 9P does, V3 does not */
-
-		int rc = rgw_open(export->rgw_fs, handle->rgw_fh, posix_flags,
-				  (!state) ? RGW_OPEN_FLAG_V3
-					   : RGW_OPEN_FLAG_NONE);
-
-		if (rc < 0) {
-			/* We had a failure on open - we need to revert the
-			 * share.
-			 */
-			update_share_counters_locked(obj_hdl, &handle->share,
-						     openflags, old_openflags);
-		}
-
-		status = rgw2fsal_error(rc);
+	if (os->open.fd == NULL) {
+		/* a first open by this call (9P lopen) */
+		rc = rgw_open2(export->rgw_fs, handle->rgw_fh, &os->open.fd,
+			       NULL, posix_flags, RGW_OPEN_FLAG_NONE);
+	} else {
+		rc = rgw_reopen2(os->open.fd, posix_flags, RGW_OPEN_FLAG_NONE);
+	}
+	if (rc < 0) {
+		update_share_counters_locked(obj_hdl, &handle->share,
+					     openflags, old_openflags);
+		return rgw2fsal_error(rc);
 	}
 
-	return status;
-}
+	os->open.openflags = FSAL_O_NFS_FLAGS(openflags);
+	return fsalstat(ERR_FSAL_NO_ERROR, 0);
+} /* rgw_fsal_reopen2 */
 
 /**
  * @brief Read data from a file
@@ -1280,11 +1147,12 @@ void rgw_fsal_read2(struct fsal_obj_handle *obj_hdl, bool bypass,
 {
 	struct rgw_export *export =
 		container_of(op_ctx->fsal_export, struct rgw_export, export);
-
 	struct rgw_handle *handle =
 		container_of(obj_hdl, struct rgw_handle, handle);
-	uint64_t offset = read_arg->offset;
-	int i;
+	fsal_status_t status = { ERR_FSAL_NO_ERROR, 0 };
+	rgw_open_fd fd = NULL;
+	uint64_t nb_read = 0;
+	int rc;
 
 	LogFullDebug(COMPONENT_FSAL, "%s enter obj_hdl %p state %p", __func__,
 		     obj_hdl, read_arg->state);
@@ -1296,30 +1164,38 @@ void rgw_fsal_read2(struct fsal_obj_handle *obj_hdl, bool bypass,
 		return;
 	}
 
-	/* RGW does not support a file descriptor abstraction--so
-	 * reads are handle based */
-
-	for (i = 0; i < read_arg->iov_count; i++) {
-		size_t nb_read;
-		int rc = rgw_read(export->rgw_fs, handle->rgw_fh, offset,
-				  read_arg->iov[i].iov_len, &nb_read,
-				  read_arg->iov[i].iov_base,
-				  RGW_READ_FLAG_NONE);
-
-		if (rc < 0) {
-			done_cb(obj_hdl, rgw2fsal_error(rc), read_arg,
-				caller_arg);
+	if (read_arg->state == NULL) {
+		/* no state:  a share reservation for the read's duration, on
+		 * the global open */
+		status = check_share_conflict_and_update_locked(
+			obj_hdl, &handle->share, FSAL_O_CLOSED, FSAL_O_READ,
+			bypass);
+		if (FSAL_IS_ERROR(status)) {
+			done_cb(obj_hdl, status, read_arg, caller_arg);
 			return;
 		}
-
-		read_arg->io_amount += nb_read;
-		offset += nb_read;
+		rc = rgw_global_fd(export, handle, O_RDONLY, &fd);
+	} else {
+		fd = rgw_open_of(handle, read_arg->state)->fd;
+		rc = (fd == NULL) ? -EBADF : 0;
 	}
 
-	read_arg->end_of_file = (read_arg->io_amount == 0);
+	if (rc == 0)
+		rc = rgw_readv(fd, read_arg->iov, read_arg->iov_count,
+			       read_arg->offset, &nb_read, RGW_READ_FLAG_NONE);
+	if (rc < 0) {
+		status = rgw2fsal_error(rc);
+	} else {
+		read_arg->io_amount = nb_read;
+		read_arg->end_of_file = (nb_read == 0);
+	}
 
-	done_cb(obj_hdl, fsalstat(0, 0), read_arg, caller_arg);
-}
+	if (read_arg->state == NULL)
+		update_share_counters_locked(obj_hdl, &handle->share,
+					     FSAL_O_READ, FSAL_O_CLOSED);
+
+	done_cb(obj_hdl, status, read_arg, caller_arg);
+} /* rgw_fsal_read2 */
 
 /**
  * @brief Write data to a file
@@ -1346,48 +1222,55 @@ void rgw_fsal_write2(struct fsal_obj_handle *obj_hdl, bool bypass,
 {
 	struct rgw_export *export =
 		container_of(op_ctx->fsal_export, struct rgw_export, export);
-
 	struct rgw_handle *handle =
 		container_of(obj_hdl, struct rgw_handle, handle);
-	int rc, i;
-	uint64_t offset = write_arg->offset;
+	struct rgw_call_ctx ctx = { .client_tag = rgw_client_tag() };
+	fsal_status_t status = { ERR_FSAL_NO_ERROR, 0 };
+	rgw_open_fd fd = NULL;
+	uint64_t nb_written = 0;
+	int rc;
 
 	LogFullDebug(COMPONENT_FSAL, "%s enter obj_hdl %p state %p", __func__,
 		     obj_hdl, write_arg->state);
 
-	/* XXX note no call to fsal_find_fd (or wrapper) */
-
-	for (i = 0; i < write_arg->iov_count; i++) {
-		size_t nb_write;
-
-		rc = rgw_write(export->rgw_fs, handle->rgw_fh, offset,
-			       write_arg->iov[i].iov_len, &nb_write,
-			       write_arg->iov[i].iov_base,
-			       (!write_arg->state) ? RGW_OPEN_FLAG_V3
-						   : RGW_OPEN_FLAG_NONE);
-
-		if (rc < 0) {
-			done_cb(obj_hdl, rgw2fsal_error(rc), write_arg,
-				caller_arg);
+	if (write_arg->state == NULL) {
+		/* no state:  a share reservation for the write's duration, on
+		 * the global open, which the write upgrades */
+		status = check_share_conflict_and_update_locked(
+			obj_hdl, &handle->share, FSAL_O_CLOSED, FSAL_O_WRITE,
+			bypass);
+		if (FSAL_IS_ERROR(status)) {
+			done_cb(obj_hdl, status, write_arg, caller_arg);
 			return;
 		}
-
-		write_arg->io_amount += nb_write;
-		offset += nb_write;
+		rc = rgw_global_fd(export, handle, O_RDWR, &fd);
+	} else {
+		fd = rgw_open_of(handle, write_arg->state)->fd;
+		rc = (fd == NULL) ? -EBADF : 0;
 	}
-	if (write_arg->fsal_stable) {
-		rc = rgw_fsync(export->rgw_fs, handle->rgw_fh,
-			       RGW_WRITE_FLAG_NONE);
-		if (rc < 0) {
-			write_arg->fsal_stable = false;
-			done_cb(obj_hdl, rgw2fsal_error(rc), write_arg,
-				caller_arg);
-			return;
+
+	if (rc == 0)
+		rc = rgw_writev2(fd, write_arg->iov, write_arg->iov_count,
+				 write_arg->offset, &nb_written, &ctx,
+				 RGW_WRITE_FLAG_NONE);
+	if (rc == 0) {
+		write_arg->io_amount = nb_written;
+		if (write_arg->fsal_stable) {
+			rc = rgw_fsync(export->rgw_fs, handle->rgw_fh,
+				       RGW_WRITE_FLAG_NONE);
+			if (rc < 0)
+				write_arg->fsal_stable = false;
 		}
 	}
+	if (rc < 0)
+		status = rgw2fsal_error(rc);
 
-	done_cb(obj_hdl, fsalstat(ERR_FSAL_NO_ERROR, 0), write_arg, caller_arg);
-}
+	if (write_arg->state == NULL)
+		update_share_counters_locked(obj_hdl, &handle->share,
+					     FSAL_O_WRITE, FSAL_O_CLOSED);
+
+	done_cb(obj_hdl, status, write_arg, caller_arg);
+} /* rgw_fsal_write2 */
 
 /**
  * @brief Commit written data
@@ -1442,13 +1325,48 @@ fsal_status_t rgw_fsal_commit2(struct fsal_obj_handle *obj_hdl, off_t offset,
  * @returns a state structure.
  */
 
+static void rgw_free_state(struct state_t *state)
+{
+	struct rgw_open_state *os =
+		container_of(state, struct rgw_open_state, state);
+
+	/* the state's own open:  close2 ended its session, or the release
+	 * ends it now;  freed after every i/o holding the state returned */
+	if (os->open.fd != NULL) {
+		int rc = rgw_release2(os->open.fd, RGW_RELEASE_FLAG_NONE);
+
+		if (rc < 0)
+			LogMajor(COMPONENT_FSAL,
+				 "rgw_release2 of state %p returned %d", state,
+				 rc);
+		os->open.fd = NULL;
+	}
+
+	/* a lock state's open state, which may be freed here in turn */
+	if (os->related != NULL)
+		dec_state_t_ref(&os->related->state);
+
+	gsh_free(os, MEM_COMP_STATE);
+}
+
 struct state_t *rgw_alloc_state(struct fsal_export *exp_hdl,
 				enum state_type state_type,
 				struct state_t *related_state)
 {
-	return init_state(gsh_calloc(1, sizeof(struct rgw_open_state),
-				     MEM_COMP_STATE),
-			  NULL, state_type, related_state);
+	struct rgw_open_state *os =
+		gsh_calloc(1, sizeof(struct rgw_open_state), MEM_COMP_STATE);
+
+	/* a lock state does its i/o through the open state it was created
+	 * under:  hold that state for this one's lifetime.  A delegation,
+	 * which outlives its open, will hold an open of its own */
+	if (state_type == STATE_TYPE_LOCK && related_state != NULL) {
+		inc_state_t_ref(related_state);
+		os->related = container_of(related_state,
+					   struct rgw_open_state, state);
+	}
+
+	return init_state(&os->state, rgw_free_state, state_type,
+			  related_state);
 }
 
 /**
@@ -1468,75 +1386,67 @@ struct state_t *rgw_alloc_state(struct fsal_export *exp_hdl,
 fsal_status_t rgw_fsal_close2(struct fsal_obj_handle *obj_hdl,
 			      struct state_t *state)
 {
-	int rc;
-	struct rgw_open_state *open_state;
-	fsal_status_t status;
-	fsal_openflags_t *openflags;
-
-	struct rgw_export *export =
-		container_of(op_ctx->fsal_export, struct rgw_export, export);
-
 	struct rgw_handle *handle =
 		container_of(obj_hdl, struct rgw_handle, handle);
+	struct rgw_open_state *os;
+	fsal_openflags_t openflags;
+	rgw_open_fd fd;
+	int rc;
 
 	LogFullDebug(COMPONENT_FSAL, "%s enter obj_hdl %p state %p", __func__,
 		     obj_hdl, state);
 
+	if (state == NULL)
+		return obj_hdl->obj_ops->close(obj_hdl);
+	os = container_of(state, struct rgw_open_state, state);
+
+	/* Ganesha's view first, under obj_lock;  the close, which may
+	 * publish, after it */
 	PTHREAD_RWLOCK_wrlock(&obj_hdl->obj_lock);
-
-	if (state) {
-		open_state = (struct rgw_open_state *)state;
-
-		LogFullDebug(COMPONENT_FSAL, "%s called w/open_state %p",
-			     __func__, open_state);
-
-		if (state->state_type == STATE_TYPE_SHARE ||
-		    state->state_type == STATE_TYPE_NLM_SHARE ||
-		    state->state_type == STATE_TYPE_9P_FID) {
-			/* This is a share state, we must update the share
-			 * counters.  This can block over an I/O operation.
-			 */
-
-			update_share_counters(&handle->share, handle->openflags,
-					      FSAL_O_CLOSED);
-		}
-
-		openflags = &open_state->openflags;
-	} else {
-		openflags = &handle->openflags;
-	}
-
-	if (unlikely(*openflags == FSAL_O_CLOSED)) {
-		status = fsalstat(ERR_FSAL_NOT_OPENED, 0);
-	} else {
-		rc = rgw_close(export->rgw_fs, handle->rgw_fh,
-			       RGW_CLOSE_FLAG_NONE);
-		if (rc < 0) {
-			status = rgw2fsal_error(rc);
-		} else {
-			*openflags = FSAL_O_CLOSED;
-			status = fsalstat(ERR_FSAL_NO_ERROR, 0);
-		}
-	}
-
+	openflags = os->open.openflags;
+	fd = os->open.fd;
+	if (openflags != FSAL_O_CLOSED &&
+	    (state->state_type == STATE_TYPE_SHARE ||
+	     state->state_type == STATE_TYPE_NLM_SHARE ||
+	     state->state_type == STATE_TYPE_9P_FID))
+		update_share_counters(&handle->share, openflags,
+				      FSAL_O_CLOSED);
+	os->open.openflags = FSAL_O_CLOSED;
 	PTHREAD_RWLOCK_unlock(&obj_hdl->obj_lock);
 
-	return status;
+	if (openflags == FSAL_O_CLOSED || fd == NULL)
+		return fsalstat(ERR_FSAL_NOT_OPENED, 0);
+
+	/* the session ends;  the record is freed with the state */
+	rc = rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+	if (rc < 0)
+		return rgw2fsal_error(rc);
+	return fsalstat(ERR_FSAL_NO_ERROR, 0);
 }
 
 /**
  * @brief Close the global FD for a file
  *
- * This function closes a file, freeing resources used for read/write
- * access and releasing capabilities.
-  *
- * @param[in] handle_pub File to close
-  *
-  * @return FSAL status.
-  */
-static fsal_status_t rgw_fsal_close(struct fsal_obj_handle *handle_pub)
+ * Ganesha's close of the global open.  librgw owns that open and
+ * finalizes it when it goes idle;  only Ganesha's view of it changes.
+ *
+ * @param[in] obj_hdl File to close
+ *
+ * @return FSAL status.
+ */
+static fsal_status_t rgw_fsal_close(struct fsal_obj_handle *obj_hdl)
 {
-	return rgw_fsal_close2(handle_pub, NULL);
+	struct rgw_handle *handle =
+		container_of(obj_hdl, struct rgw_handle, handle);
+	fsal_status_t status = { ERR_FSAL_NO_ERROR, 0 };
+
+	PTHREAD_RWLOCK_wrlock(&obj_hdl->obj_lock);
+	if (handle->global.openflags == FSAL_O_CLOSED)
+		status = fsalstat(ERR_FSAL_NOT_OPENED, 0);
+	handle->global.openflags = FSAL_O_CLOSED;
+	PTHREAD_RWLOCK_unlock(&obj_hdl->obj_lock);
+
+	return status;
 }
 
 /**
