@@ -1703,37 +1703,40 @@ out:
 }
 
 struct lxattr_cb_arg {
-	count4 max;
-	xattrlist4 *names;
+	char *buf;
+	size_t len;
+	size_t size;
 };
 
 #define XATTR_USER_PREFIX "user."
 #define XATTR_USER_PREFIX_LEN (sizeof(XATTR_USER_PREFIX) - 1)
 
+/* librgw returns names without a namespace;  build the buffer listxattr(2)
+ * would return, "user."-prefixed and NUL-separated, for
+ * fsal_listxattr_helper(), which strips the prefix and applies the byte
+ * budget and the cookie. */
 static int lsxattr_cb(rgw_xattrlist *attrs, void *arg, uint32_t flag)
 {
 	struct lxattr_cb_arg *cb_arg = (struct lxattr_cb_arg *)arg;
 
 	for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
 		rgw_xattr *xattr = &(attrs->xattrs[ix]);
-		component4 *entry =
-			&(cb_arg->names->xl4_entries[cb_arg->names->xl4_count]);
+		size_t need = XATTR_USER_PREFIX_LEN + xattr->key.len + 1;
 
-		/* defensive checks borrowed from Jeff Layton's helper */
-		if (xattr->key.len < XATTR_USER_PREFIX_LEN + 1)
-			return 0;
+		if (xattr->key.len == 0)
+			continue;
 
-		if (strncmp(xattr->key.val, XATTR_USER_PREFIX,
-			    XATTR_USER_PREFIX_LEN))
-			return 0;
-
-		copy_into_utf8string(entry, xattr->key.val, xattr->key.len);
-
-		cb_arg->names->xl4_count++;
-
-		if (cb_arg->names->xl4_count == cb_arg->max) {
-			return RGW_LSXATTR_FLAG_STOP;
+		if (cb_arg->len + need > cb_arg->size) {
+			cb_arg->size = (cb_arg->len + need) * 2;
+			cb_arg->buf = gsh_realloc(cb_arg->buf, cb_arg->size,
+						  MEM_COMP_FSAL);
 		}
+		memcpy(cb_arg->buf + cb_arg->len, XATTR_USER_PREFIX,
+		       XATTR_USER_PREFIX_LEN);
+		memcpy(cb_arg->buf + cb_arg->len + XATTR_USER_PREFIX_LEN,
+		       xattr->key.val, xattr->key.len);
+		cb_arg->len += need;
+		cb_arg->buf[cb_arg->len - 1] = '\0';
 	}
 
 	return 0;
@@ -1760,7 +1763,6 @@ static fsal_status_t listxattrs(struct fsal_obj_handle *obj_hdl,
 				bool_t *lr_eof, xattrlist4 *lr_names)
 {
 	int rc = 0;
-	int errsv = 0;
 	fsal_status_t status = { 0, 0 };
 
 	struct rgw_export *export =
@@ -1768,35 +1770,25 @@ static fsal_status_t listxattrs(struct fsal_obj_handle *obj_hdl,
 	struct rgw_handle *handle =
 		container_of(obj_hdl, struct rgw_handle, handle);
 
-	struct lxattr_cb_arg cb_arg;
-
-	/* XXX: ffilz: the doc in fsal_api strongly implies this buffer is pre-allocated,
-	 * but it's not */
-	lr_names->xl4_entries =
-		gsh_calloc(la_maxcount, sizeof(xattrlist4), MEM_COMP_PROTOCOL);
-	lr_names->xl4_count = 0; /* defensive */
-	cb_arg.names = lr_names;
-	cb_arg.max = la_maxcount;
+	struct lxattr_cb_arg cb_arg = { NULL, 0, 0 };
 
 	rc = rgw_lsxattrs(export->rgw_fs, handle->rgw_fh,
 			  NULL /* filter_prefix not yet implemented in RGW */,
 			  lsxattr_cb, &cb_arg, RGW_LSXATTR_FLAG_NONE);
 
+	/* librgw returns -errno */
 	if (rc < 0) {
-		errsv = errno;
-		LogDebug(COMPONENT_FSAL, "LISTXATTRS returned rc %d errsv %d",
-			 rc, errsv);
-		status = fsalstat(posix2fsal_error(errsv), errsv);
+		LogDebug(COMPONENT_FSAL, "LISTXATTRS returned rc %d", rc);
+		status = fsalstat(posix2fsal_error(-rc), -rc);
 		goto out;
 	}
 
-	/* Setting lr_eof true unconditionally since cookie isn't implemented yet */
-	*la_cookie = cb_arg.names->xl4_count;
-	*lr_eof = true;
-
-	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
+	status = fsal_listxattr_helper(cb_arg.buf, cb_arg.len, la_maxcount,
+				       la_cookie, lr_eof, lr_names);
 
 out:
+	if (cb_arg.buf)
+		gsh_free(cb_arg.buf, MEM_COMP_FSAL);
 	return status;
 }
 
