@@ -1517,12 +1517,32 @@ static void handle_to_key(struct fsal_obj_handle *obj_hdl,
 
 #ifdef USE_FSAL_RGW_XATTRS
 
+struct getxattr_cb_arg {
+	xattrvalue4 *value;
+	bool found;
+	bool too_big;
+};
+
+/* Fill the buffer the core allocated (its length plus one), as other FSALs
+ * do:  with no buffer, report only the length;  too small, XATTR2BIG, on
+ * which the core asks for the length and retries.  librgw does not call
+ * back for an absent name, so the caller must check found. */
 static int getxattr_cb(rgw_xattrlist *attrs, void *arg, uint32_t flags)
 {
-	xattrvalue4 *cb_arg = (xattrvalue4 *)arg;
+	struct getxattr_cb_arg *cb_arg = (struct getxattr_cb_arg *)arg;
+	xattrvalue4 *xa_value = cb_arg->value;
+	uint32_t len = attrs->xattrs->val.len;
 
-	copy_into_utf8string(cb_arg, attrs->xattrs->val.val,
-			     attrs->xattrs->val.len);
+	cb_arg->found = true;
+	if (xa_value->utf8string_val == NULL) {
+		xa_value->utf8string_len = len;
+	} else if (len > xa_value->utf8string_len) {
+		cb_arg->too_big = true;
+	} else {
+		memcpy(xa_value->utf8string_val, attrs->xattrs->val.val, len);
+		xa_value->utf8string_val[len] = '\0';
+		xa_value->utf8string_len = len;
+	}
 
 	return 0;
 }
@@ -1541,7 +1561,6 @@ static fsal_status_t getxattrs(struct fsal_obj_handle *obj_hdl,
 			       xattrvalue4 *xa_name, xattrvalue4 *xa_value)
 {
 	int rc = 0;
-	int errsv = 0;
 	fsal_status_t status;
 
 	struct rgw_export *export =
@@ -1554,29 +1573,40 @@ static fsal_status_t getxattrs(struct fsal_obj_handle *obj_hdl,
 	rgw_xattrstr xattr_v = { NULL, 0 };
 	rgw_xattr xattrs[1] = { { xattr_k, xattr_v } };
 	rgw_xattrlist xattrlist = { xattrs, 1 };
+	struct getxattr_cb_arg cb_arg = { xa_value, false, false };
 
 	rc = rgw_getxattrs(export->rgw_fs, handle->rgw_fh, &xattrlist,
-			   getxattr_cb, xa_value, RGW_GETXATTR_FLAG_NONE);
+			   getxattr_cb, &cb_arg, RGW_GETXATTR_FLAG_NONE);
 
+	/* librgw returns -errno */
 	if (rc < 0) {
-		errsv = errno;
-		LogDebug(COMPONENT_FSAL, "GETEXATTRS returned rc %d errsv %d",
-			 rc, errsv);
+		LogDebug(COMPONENT_FSAL, "GETEXATTRS returned rc %d", rc);
 
-		if (errsv == ERANGE) {
-			status = fsalstat(ERR_FSAL_TOOSMALL, 0);
+		if (rc == -ERANGE) {
+			status = fsalstat(ERR_FSAL_XATTR2BIG, 0);
 			goto out;
 		}
-		if (errsv == ENODATA) {
-			status = fsalstat(ERR_FSAL_NOENT, 0);
+		if (rc == -ENODATA) {
+			status = fsalstat(ERR_FSAL_NOXATTR, 0);
 			goto out;
 		}
-		status = fsalstat(posix2fsal_error(errsv), errsv);
+		status = fsalstat(posix2fsal_error(-rc), -rc);
 		goto out;
 	}
 
-	LogDebug(COMPONENT_FSAL, "GETXATTRS returned value %s length %d rc %d",
-		 xa_value->utf8string_val, xa_value->utf8string_len, rc);
+	if (!cb_arg.found) {
+		status = fsalstat(ERR_FSAL_NOXATTR, 0);
+		goto out;
+	}
+	if (cb_arg.too_big) {
+		status = fsalstat(ERR_FSAL_XATTR2BIG, 0);
+		goto out;
+	}
+
+	LogDebug(COMPONENT_FSAL, "GETXATTRS returned value %.*s length %d",
+		 xa_value->utf8string_val ? xa_value->utf8string_len : 0,
+		 xa_value->utf8string_val ? xa_value->utf8string_val : "",
+		 xa_value->utf8string_len);
 
 	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
 
@@ -1600,7 +1630,6 @@ static fsal_status_t setxattrs(struct fsal_obj_handle *obj_hdl,
 			       xattrvalue4 *xa_value)
 {
 	int rc = 0;
-	int errsv = 0;
 	fsal_status_t status = { 0, 0 };
 
 	struct rgw_export *export =
@@ -1618,11 +1647,10 @@ static fsal_status_t setxattrs(struct fsal_obj_handle *obj_hdl,
 	rc = rgw_setxattrs(export->rgw_fs, handle->rgw_fh, &xattrlist,
 			   RGW_SETXATTR_FLAG_NONE);
 
+	/* librgw returns -errno */
 	if (rc < 0) {
-		errsv = errno;
-		LogDebug(COMPONENT_FSAL, "SETXATTRS returned rc %d errsv %d",
-			 rc, errsv);
-		status = fsalstat(posix2fsal_error(errsv), errsv);
+		LogDebug(COMPONENT_FSAL, "SETXATTRS returned rc %d", rc);
+		status = fsalstat(posix2fsal_error(-rc), -rc);
 		goto out;
 	}
 	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
@@ -1646,7 +1674,6 @@ static fsal_status_t removexattrs(struct fsal_obj_handle *obj_hdl,
 				  xattrvalue4 *xa_name)
 {
 	int rc = 0;
-	int errsv = 0;
 	fsal_status_t status = { 0, 0 };
 
 	struct rgw_export *export =
@@ -1663,11 +1690,10 @@ static fsal_status_t removexattrs(struct fsal_obj_handle *obj_hdl,
 	rc = rgw_rmxattrs(export->rgw_fs, handle->rgw_fh, &xattrlist,
 			  RGW_RMXATTR_FLAG_NONE);
 
+	/* librgw returns -errno */
 	if (rc < 0) {
-		errsv = errno;
-		LogDebug(COMPONENT_FSAL, "REMOVEXATTRS returned rc %d errsv %d",
-			 rc, errsv);
-		status = fsalstat(posix2fsal_error(errsv), errsv);
+		LogDebug(COMPONENT_FSAL, "REMOVEXATTRS returned rc %d", rc);
+		status = fsalstat(posix2fsal_error(-rc), -rc);
 		goto out;
 	}
 	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
