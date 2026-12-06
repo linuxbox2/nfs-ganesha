@@ -72,6 +72,13 @@ static fsal_status_t mdc_up_invalidate(const struct fsal_up_vector *vec,
 		goto out;
 	}
 
+	/*
+	 * attr_generation before the trust bit, as mdcache_file.c does:  a
+	 * refresh in flight then trusts no attributes it read before this
+	 * invalidation
+	 */
+	if (flags & MDCACHE_TRUST_ATTRS)
+		atomic_inc_uint32_t(&entry->attr_generation);
 	atomic_clear_uint32_t_bits(&entry->mde_flags,
 				   flags & FSAL_UP_INVALIDATE_CACHE);
 
