@@ -149,6 +149,13 @@ static fsal_status_t init_config(struct fsal_module *module_in,
  * @return FSAL status.
  */
 
+/* the export's FSIO invalidation delivery (librgw's rgw_mount_args) */
+static struct config_item_list fsio_deliveries[] = {
+	CONFIG_LIST_TOK("relaxed", RGW_FSIO_DELIVERY_RELAXED),
+	CONFIG_LIST_TOK("reliable", RGW_FSIO_DELIVERY_RELIABLE),
+	CONFIG_LIST_EOL
+};
+
 static struct config_item export_params[] = {
 	CONF_ITEM_NOOP("name"),
 	CONF_MAND_STR("user_id", 0, MAXUIDLEN, NULL, rgw_export, rgw_user_id),
@@ -156,6 +163,8 @@ static struct config_item export_params[] = {
 		      rgw_access_key_id),
 	CONF_MAND_STR("secret_access_key", 0, MAXSECRETLEN, NULL, rgw_export,
 		      rgw_secret_access_key),
+	CONF_ITEM_TOKEN("FSIO_Delivery", RGW_FSIO_DELIVERY_RELAXED,
+			fsio_deliveries, rgw_export, fsio_delivery),
 	CONFIG_EOL
 };
 
@@ -277,41 +286,42 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 
 	initialized = true;
 
-#ifndef USE_FSAL_RGW_MOUNT2
-	rgw_status = rgw_mount(RGWFSM.rgw, export->rgw_user_id,
-			       export->rgw_access_key_id,
-			       export->rgw_secret_access_key, &export->rgw_fs,
-			       RGW_MOUNT_FLAG_NONE);
-#else
+	const char *rgw_root = "/";
+#ifdef USE_FSAL_RGW_MOUNT2
 	const char *rgw_fullpath = CTX_FULLPATH(op_ctx);
 
-	if (strcmp(rgw_fullpath, "/") && strchr(rgw_fullpath, '/') &&
-	    (strchr(rgw_fullpath, '/') - rgw_fullpath) > 1) {
-		/* case : "bucket_name/dir" */
-		rgw_status = rgw_mount(RGWFSM.rgw, export->rgw_user_id,
-				       export->rgw_access_key_id,
-				       export->rgw_secret_access_key,
-				       &export->rgw_fs, RGW_MOUNT_FLAG_NONE);
-	} else {
-		/* case : "/" of "bucket_name" or "/bucket_name" */
+	/*
+	 * "bucket_name/dir" mounts "/";  "/", "bucket_name" or
+	 * "/bucket_name" mount that
+	 */
+	if (!(strcmp(rgw_fullpath, "/") && strchr(rgw_fullpath, '/') &&
+	      (strchr(rgw_fullpath, '/') - rgw_fullpath) > 1)) {
 		if (strcmp(rgw_fullpath, "/") && strchr(rgw_fullpath, '/') &&
 		    (strchr(rgw_fullpath, '/') - rgw_fullpath) == 0) {
 			rgw_fullpath = rgw_fullpath + 1;
 		}
-		rgw_status = rgw_mount2(RGWFSM.rgw, export->rgw_user_id,
-					export->rgw_access_key_id,
-					export->rgw_secret_access_key,
-					rgw_fullpath, &export->rgw_fs,
-					RGW_MOUNT_FLAG_NONE);
+		rgw_root = rgw_fullpath;
 	}
 #endif
+	const struct rgw_mount_args margs = {
+		.fsio_delivery = export->fsio_delivery
+	};
+
+	rgw_status = rgw_mount3(RGWFSM.rgw, export->rgw_user_id,
+				export->rgw_access_key_id,
+				export->rgw_secret_access_key, rgw_root, &margs,
+				&export->rgw_fs, RGW_MOUNT_FLAG_NONE);
 	if (rgw_status != 0) {
 		status.major = ERR_FSAL_SERVERFAULT;
 		LogCrit(COMPONENT_FSAL, "Unable to mount RGW cluster for %s.",
 			CTX_FULLPATH(op_ctx));
 		if (rgw_status == -EINVAL) {
+			/*
+			 * or FSIO_Delivery differs from another export of
+			 * the same bucket's
+			 */
 			LogCrit(COMPONENT_FSAL,
-				"Authorization Failed for user %s ",
+				"Authorization failed for user %s, or a conflicting FSIO_Delivery",
 				export->rgw_user_id);
 		}
 		goto error;
@@ -321,7 +331,7 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 		status.major = ERR_FSAL_SERVERFAULT;
 		LogCrit(COMPONENT_FSAL, "Unable to attach export for %s.",
 			CTX_FULLPATH(op_ctx));
-		goto error;
+		goto error_umount;
 	}
 
 	if (rgw_register_invalidate(export->rgw_fs, rgw_fs_invalidate,
@@ -330,7 +340,8 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 		LogCrit(COMPONENT_FSAL,
 			"Unable to register invalidates for %s.",
 			CTX_FULLPATH(op_ctx));
-		goto error;
+		status.major = ERR_FSAL_SERVERFAULT;
+		goto error_detach;
 	}
 
 	export->export.fsal = module_in;
@@ -339,13 +350,15 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 
 	rc = rgw_getattr(export->rgw_fs, export->rgw_fs->root_fh, &st,
 			 RGW_GETATTR_FLAG_NONE);
-	if (rc < 0)
-		return rgw2fsal_error(rc);
+	if (rc < 0) {
+		status = rgw2fsal_error(rc);
+		goto error_detach;
+	}
 
 	rc = construct_handle(export, export->rgw_fs->root_fh, &st, &handle);
 	if (rc < 0) {
 		status = rgw2fsal_error(rc);
-		goto error;
+		goto error_detach;
 	}
 
 	op_ctx->fsal_export = &export->export;
@@ -355,6 +368,14 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 
 	return status;
 
+	/*
+	 * the mount goes before the export is freed:  its registered
+	 * callback holds the export
+	 */
+error_detach:
+	fsal_detach_export(module_in, &export->export.exports);
+error_umount:
+	(void)rgw_umount(export->rgw_fs, RGW_UMOUNT_FLAG_NONE);
 error:
 	gsh_free(export, MEM_COMP_EXPORT);
 

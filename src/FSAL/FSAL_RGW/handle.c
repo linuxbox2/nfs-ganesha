@@ -1625,6 +1625,35 @@ out:
  * @param[in]  xa_value Input xattr value to be set
  */
 
+/*
+ * The own-handle up-call:  mdcache passes setxattrs and removexattrs
+ * straight through, unlike setattr2, and keeps the attributes and change
+ * value it had;  invalidated before the call returns, the reply's
+ * after-change value is read fresh (FSIO design §4.6)
+ */
+static void own_handle_upcall(struct rgw_export *export,
+			      struct rgw_handle *handle)
+{
+	const struct fsal_up_vector *up_ops = export->export.up_ops;
+	struct gsh_buffdesc fh_desc = { .addr = &handle->rgw_fh->fh_hk,
+					.len = sizeof(struct rgw_fh_hk) };
+	fsal_status_t status;
+
+	if (!up_ops)
+		return;
+
+	status = up_ops->invalidate(up_ops, &fh_desc,
+				    FSAL_UP_INVALIDATE_CACHE);
+	if (FSAL_IS_ERROR(status)) {
+		LogMajor(COMPONENT_FSAL_UP,
+			 "own-handle invalidate of %" PRIu64 ":%" PRIu64
+			 " failed:  %s",
+			 handle->rgw_fh->fh_hk.bucket,
+			 handle->rgw_fh->fh_hk.object,
+			 msg_fsal_err(status.major));
+	}
+}
+
 static fsal_status_t setxattrs(struct fsal_obj_handle *obj_hdl,
 			       setxattr_option4 sa_type, xattrvalue4 *xa_name,
 			       xattrvalue4 *xa_value)
@@ -1653,6 +1682,7 @@ static fsal_status_t setxattrs(struct fsal_obj_handle *obj_hdl,
 		status = fsalstat(posix2fsal_error(-rc), -rc);
 		goto out;
 	}
+	own_handle_upcall(export, handle);
 	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
 
 out:
@@ -1696,6 +1726,7 @@ static fsal_status_t removexattrs(struct fsal_obj_handle *obj_hdl,
 		status = fsalstat(posix2fsal_error(-rc), -rc);
 		goto out;
 	}
+	own_handle_upcall(export, handle);
 	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
 
 out:

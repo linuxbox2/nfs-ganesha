@@ -50,14 +50,15 @@
  *
  * @param[in] cmount The mount context
  * @param[in] fh_hk The object being invalidated
- * @param[in] arg Opaque argument, currently a pointer to export
+ * @param[in] handle The export registered, the stacked export over ours
  *
  * @return FSAL status codes.
  */
 
 void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk)
 {
-	struct rgw_export *export = (struct rgw_export *)handle;
+	/* the export registered:  the stacked (mdcache) export over ours */
+	struct fsal_export *export = (struct fsal_export *)handle;
 	const struct fsal_up_vector *up_ops;
 
 	LogFullDebug(COMPONENT_FSAL_UP,
@@ -70,7 +71,7 @@ void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk)
 		return;
 	}
 
-	up_ops = export->export.up_ops;
+	up_ops = export->up_ops;
 	if (!up_ops) {
 		LogMajor(COMPONENT_FSAL_UP,
 			 "up/invalidate: nil FSAL_UP ops vector");

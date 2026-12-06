@@ -81,6 +81,7 @@ struct rgw_export {
 	char *rgw_user_id;
 	char *rgw_access_key_id;
 	char *rgw_secret_access_key;
+	uint32_t fsio_delivery; /*< RGW_FSIO_DELIVERY_*, FSIO_Delivery */
 };
 
 /**
