@@ -61,6 +61,7 @@ static void release(struct fsal_export *export_pub)
 	export->root = NULL;
 
 	fsal_detach_export(export->export.fsal, &export->export.exports);
+	rgw_fsal_release_library(export->export.fsal);
 	free_export_ops(&export->export);
 
 	/* XXX we might need/want an rgw_unmount here, but presently,

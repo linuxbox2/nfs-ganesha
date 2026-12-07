@@ -65,6 +65,9 @@ struct rgw_fsal_module {
 };
 extern struct rgw_fsal_module RGWFSM;
 
+/* librgw shut down when the module's last export is released */
+void rgw_fsal_release_library(struct fsal_module *fsal_hdl);
+
 #define MAXUIDLEN 32
 #define MAXKEYLEN 20
 #define MAXSECRETLEN 40

@@ -385,27 +385,25 @@ error:
 	return status;
 }
 
-/* ganesha's own unload, which dlclose()s the module */
-static int (*default_unload)(struct fsal_module *fsal_hdl);
-
 /**
- * @brief Unload the FSAL:  librgw shut down first
+ * @brief Shut librgw down once the module's last export is released
  *
- * librgw's shutdown joins every Ceph thread it started.  Run from
- * finish(), a destructor dlclose() calls under the loader lock, it
- * deadlocks with any of those threads that needs that lock to exit or to
- * set up thread-local storage (Ceph's logging does).  So it runs here,
- * before the dlclose(), once nothing holds the module (the default's own
- * test).
+ * librgw_shutdown() is Ceph's final shutdown in this process:  it joins
+ * every Ceph thread librgw started, and librgw cannot be created again.
+ * Run from finish(), a destructor dlclose() calls under the loader lock,
+ * it deadlocks with any of those threads that needs that lock to exit or
+ * to set up thread-local storage (Ceph's logging does).  So it runs when
+ * the last export is released, as FSAL_CEPH shuts its mount down:  ganesha
+ * releases every export before it unloads the module.
  */
-static int rgw_unload(struct fsal_module *fsal_hdl)
+void rgw_fsal_release_library(struct fsal_module *fsal_hdl)
 {
-	if (RGWFSM.rgw && atomic_fetch_int32_t(&fsal_hdl->refcount) == 0 &&
-	    glist_empty(&fsal_hdl->exports)) {
+	PTHREAD_MUTEX_lock(&init_mtx);
+	if (RGWFSM.rgw && glist_empty(&fsal_hdl->exports)) {
 		librgw_shutdown(RGWFSM.rgw);
 		RGWFSM.rgw = NULL;
 	}
-	return default_unload(fsal_hdl);
+	PTHREAD_MUTEX_unlock(&init_mtx);
 }
 
 /**
@@ -435,8 +433,6 @@ MODULE_INIT void init(void)
 	/* Set up module operations */
 	myself->m_ops.create_export = create_export;
 	myself->m_ops.init_config = init_config;
-	default_unload = myself->m_ops.unload;
-	myself->m_ops.unload = rgw_unload;
 
 	/* Initialize the fsal_obj_handle ops for FSAL RGW */
 	handle_ops_init(&RGWFSM.handle_ops);
@@ -463,8 +459,8 @@ MODULE_FINI void finish(void)
 	}
 
 	/*
-	 * release the library, if rgw_unload() did not:  a process exiting
-	 * without the FSAL destroyer
+	 * release the library, if the last export's release did not:  a
+	 * process exiting without the FSAL destroyer
 	 */
 	if (RGWFSM.rgw) {
 		librgw_shutdown(RGWFSM.rgw);
