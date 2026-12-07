@@ -215,3 +215,19 @@ void deconstruct_handle(struct rgw_handle *obj)
 	fsal_obj_handle_fini(&obj->handle, true);
 	gsh_free(obj, MEM_COMP_FSAL);
 }
+
+/**
+ * @brief The attributes of a stat, with librgw's change value
+ *
+ * For a file FSIO serves, librgw reports the change value itself
+ * (rgw_getattr2(), rgw_open_args.change_out:  twice the head's RADOS mtime
+ * in ns, FSIO design §4.6), as FSAL_CEPH reports stx_version;  0 where it
+ * has none, and ganesha's own max(mtime, ctime) stands.
+ */
+void rgw2fsal_attributes(const struct stat *st, uint64_t change,
+			 struct fsal_attrlist *attrs)
+{
+	posix2fsal_attributes_all(st, attrs);
+	if (change != 0 && FSAL_TEST_MASK(attrs->valid_mask, ATTR_CHANGE))
+		attrs->change = change;
+}

@@ -98,6 +98,7 @@ static fsal_status_t lookup_path(struct fsal_export *export_pub,
 	fsal_status_t status = { ERR_FSAL_NO_ERROR, 0 };
 	/* The buffer in which to store stat info */
 	struct stat st;
+	uint64_t change = 0;
 	/* Return code from Ceph */
 	int rc;
 	/* temp filehandle */
@@ -181,8 +182,8 @@ static fsal_status_t lookup_path(struct fsal_export *export_pub,
 			return rgw2fsal_error(rc);
 		}
 	} else {
-		rc = rgw_getattr(export->rgw_fs, rgw_fh, &st,
-				 RGW_GETATTR_FLAG_NONE);
+		rc = rgw_getattr2(export->rgw_fs, rgw_fh, &st, &change,
+				  RGW_GETATTR_FLAG_NONE);
 		if (rc < 0) {
 			return rgw2fsal_error(rc);
 		}
@@ -204,7 +205,7 @@ static fsal_status_t lookup_path(struct fsal_export *export_pub,
 	*pub_handle = &handle->handle;
 
 	if (attrs_out != NULL) {
-		posix2fsal_attributes_all(&st, attrs_out);
+		rgw2fsal_attributes(&st, change, attrs_out);
 	}
 
 	return status;
@@ -264,6 +265,7 @@ static fsal_status_t create_handle(struct fsal_export *export_pub,
 	int rc = 0;
 	/* Stat buffer */
 	struct stat st;
+	uint64_t change = 0;
 	/* Handle to be created */
 	struct rgw_handle *handle = NULL;
 	/* RGW fh hash key */
@@ -285,7 +287,8 @@ static fsal_status_t create_handle(struct fsal_export *export_pub,
 	if (rc < 0)
 		return rgw2fsal_error(-ESTALE);
 
-	rc = rgw_getattr(export->rgw_fs, rgw_fh, &st, RGW_GETATTR_FLAG_NONE);
+	rc = rgw_getattr2(export->rgw_fs, rgw_fh, &st, &change,
+			  RGW_GETATTR_FLAG_NONE);
 	if (rc < 0)
 		return rgw2fsal_error(rc);
 
@@ -294,7 +297,7 @@ static fsal_status_t create_handle(struct fsal_export *export_pub,
 	*pub_handle = &handle->handle;
 
 	if (attrs_out != NULL) {
-		posix2fsal_attributes_all(&st, attrs_out);
+		rgw2fsal_attributes(&st, change, attrs_out);
 	}
 
 	return status;

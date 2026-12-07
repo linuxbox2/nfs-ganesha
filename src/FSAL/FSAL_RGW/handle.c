@@ -81,6 +81,7 @@ static fsal_status_t lookup_int(struct fsal_obj_handle *dir_hdl,
 {
 	int rc;
 	struct stat st;
+	uint64_t change = 0;
 	struct rgw_file_handle *rgw_fh;
 	struct rgw_handle *obj;
 
@@ -98,7 +99,8 @@ static fsal_status_t lookup_int(struct fsal_obj_handle *dir_hdl,
 	if (rc < 0)
 		return rgw2fsal_error(rc);
 
-	rc = rgw_getattr(export->rgw_fs, rgw_fh, &st, RGW_GETATTR_FLAG_NONE);
+	rc = rgw_getattr2(export->rgw_fs, rgw_fh, &st, &change,
+			  RGW_GETATTR_FLAG_NONE);
 	if (rc < 0)
 		return rgw2fsal_error(rc);
 
@@ -107,7 +109,7 @@ static fsal_status_t lookup_int(struct fsal_obj_handle *dir_hdl,
 	*obj_hdl = &obj->handle;
 
 	if (attrs_out != NULL) {
-		posix2fsal_attributes_all(&st, attrs_out);
+		rgw2fsal_attributes(&st, change, attrs_out);
 	}
 
 	return fsalstat(0, 0);
@@ -523,6 +525,7 @@ static fsal_status_t getattrs(struct fsal_obj_handle *obj_hdl,
 {
 	int rc;
 	struct stat st;
+	uint64_t change = 0;
 
 	struct rgw_export *export =
 		container_of(op_ctx->fsal_export, struct rgw_export, export);
@@ -532,8 +535,8 @@ static fsal_status_t getattrs(struct fsal_obj_handle *obj_hdl,
 
 	LogFullDebug(COMPONENT_FSAL, "%s enter obj_hdl %p", __func__, obj_hdl);
 
-	rc = rgw_getattr(export->rgw_fs, handle->rgw_fh, &st,
-			 RGW_GETATTR_FLAG_NONE);
+	rc = rgw_getattr2(export->rgw_fs, handle->rgw_fh, &st, &change,
+			  RGW_GETATTR_FLAG_NONE);
 
 	if (rc < 0) {
 		if (attrs->request_mask & ATTR_RDATTR_ERR) {
@@ -543,7 +546,7 @@ static fsal_status_t getattrs(struct fsal_obj_handle *obj_hdl,
 		return rgw2fsal_error(rc);
 	}
 
-	posix2fsal_attributes_all(&st, attrs);
+	rgw2fsal_attributes(&st, change, attrs);
 
 	return fsalstat(ERR_FSAL_NO_ERROR, 0);
 }
@@ -868,6 +871,7 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 	struct rgw_open_args args;
 	struct fsal_attrlist verifier_attr;
 	struct stat st_in, st;
+	uint64_t change = 0;
 	fsal_status_t status = { 0, 0 };
 	rgw_open_fd fd = NULL;
 	bool created = false;
@@ -888,6 +892,7 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 	memset(&st_in, 0, sizeof(st_in));
 	memset(&st, 0, sizeof(st));
 	args.attrs_out = &st;
+	args.change_out = &change;
 
 	if (name && createmode == FSAL_NO_CREATE) {
 		/* librgw has no open by name:  look it up, and open that */
@@ -1020,7 +1025,7 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 	}
 
 	if (attrs_out)
-		posix2fsal_attributes_all(&st, attrs_out);
+		rgw2fsal_attributes(&st, change, attrs_out);
 
 	/* librgw checks no permission:  only a file this call created
 	 * needs none */
