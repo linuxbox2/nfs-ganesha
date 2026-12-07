@@ -1557,6 +1557,33 @@ static int getxattr_cb(rgw_xattrlist *attrs, void *arg, uint32_t flags)
  * @param[out] xa_value Output xattr value
  */
 
+/*
+ * ganesha's xattr ops carry no export permission flags and make no access
+ * check, and librgw has no caller credentials, so FSAL_RGW checks, as other
+ * FSALs' backends do with the caller's (FSIO design §4.6, A.8).  User
+ * xattrs are metadata:  the export's metadata access, then the mode;  the
+ * export's superuser passes, a squashed root's credentials arriving mapped
+ */
+static fsal_status_t xattr_access(struct fsal_obj_handle *obj_hdl,
+				  const char *op, bool write)
+{
+	const uint32_t need = write ? EXPORT_OPTION_MD_WRITE_ACCESS :
+				      EXPORT_OPTION_MD_READ_ACCESS;
+	fsal_status_t status;
+
+	if ((op_ctx->export_perms.options & need) != need)
+		status = fsalstat(write ? ERR_FSAL_ROFS : ERR_FSAL_ACCESS, 0);
+	else
+		status = fsal_test_access(obj_hdl,
+					  FSAL_MODE_MASK_SET(write ? FSAL_W_OK :
+								     FSAL_R_OK),
+					  NULL, NULL, false);
+	if (FSAL_IS_ERROR(status))
+		LogDebug(COMPONENT_FSAL, "%s of an xattr denied:  %s", op,
+			 msg_fsal_err(status.major));
+	return status;
+}
+
 static fsal_status_t getxattrs(struct fsal_obj_handle *obj_hdl,
 			       xattrvalue4 *xa_name, xattrvalue4 *xa_value)
 {
@@ -1574,6 +1601,10 @@ static fsal_status_t getxattrs(struct fsal_obj_handle *obj_hdl,
 	rgw_xattr xattrs[1] = { { xattr_k, xattr_v } };
 	rgw_xattrlist xattrlist = { xattrs, 1 };
 	struct getxattr_cb_arg cb_arg = { xa_value, false, false };
+
+	status = xattr_access(obj_hdl, "GETXATTR", false);
+	if (FSAL_IS_ERROR(status))
+		return status;
 
 	rc = rgw_getxattrs(export->rgw_fs, handle->rgw_fh, &xattrlist,
 			   getxattr_cb, &cb_arg, RGW_GETXATTR_FLAG_NONE);
@@ -1673,6 +1704,10 @@ static fsal_status_t setxattrs(struct fsal_obj_handle *obj_hdl,
 	rgw_xattr xattr = { xattr_k, xattr_v };
 	rgw_xattrlist xattrlist = { &xattr, 1 };
 
+	status = xattr_access(obj_hdl, "SETXATTR", true);
+	if (FSAL_IS_ERROR(status))
+		return status;
+
 	rc = rgw_setxattrs(export->rgw_fs, handle->rgw_fh, &xattrlist,
 			   RGW_SETXATTR_FLAG_NONE);
 
@@ -1716,6 +1751,10 @@ static fsal_status_t removexattrs(struct fsal_obj_handle *obj_hdl,
 	rgw_xattrstr xattr_v = { NULL, 0 };
 	rgw_xattr xattr = { xattr_k, xattr_v };
 	rgw_xattrlist xattrlist = { &xattr, 1 };
+
+	status = xattr_access(obj_hdl, "REMOVEXATTR", true);
+	if (FSAL_IS_ERROR(status))
+		return status;
 
 	rc = rgw_rmxattrs(export->rgw_fs, handle->rgw_fh, &xattrlist,
 			  RGW_RMXATTR_FLAG_NONE);
@@ -1802,6 +1841,10 @@ static fsal_status_t listxattrs(struct fsal_obj_handle *obj_hdl,
 		container_of(obj_hdl, struct rgw_handle, handle);
 
 	struct lxattr_cb_arg cb_arg = { NULL, 0, 0 };
+
+	status = xattr_access(obj_hdl, "LISTXATTR", false);
+	if (FSAL_IS_ERROR(status))
+		return status;
 
 	rc = rgw_lsxattrs(export->rgw_fs, handle->rgw_fh,
 			  NULL /* filter_prefix not yet implemented in RGW */,

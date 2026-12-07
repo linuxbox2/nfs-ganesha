@@ -476,3 +476,27 @@ target_link_libraries(test_readdir_correctness
   )
 set_target_properties(test_readdir_correctness PROPERTIES COMPILE_FLAGS
   "${UNITTEST_CXX_FLAGS}")
+
+
+set(test_xattr_access_SRCS
+  test_xattr_access.cc
+  )
+
+add_executable(test_xattr_access
+  ${test_xattr_access_SRCS})
+add_sanitizers(test_xattr_access)
+
+target_link_libraries(test_xattr_access
+  ganesha_nfsd
+  ${LIBTIRPC_LIBRARIES}
+  ${UNITTEST_LIBS}
+  ${LTTNG_LIBRARIES}
+  ${LTTNG_CTL_LIBRARIES}
+  ${GPERFTOOLS_LIBRARIES}
+  )
+# no copy relocations:  a C++ binary built without -fPIC copies
+# libstdc++'s objects (std::cerr) into itself, libstdc++ constructs the
+# copy, and the FSAL, dlopen()ed with RTLD_DEEPBIND, binds librgw to
+# libstdc++'s originals, never constructed (-fPIE alone still copies)
+set_target_properties(test_xattr_access PROPERTIES COMPILE_FLAGS
+  "${UNITTEST_CXX_FLAGS} -fPIC" LINK_FLAGS "-pie")
