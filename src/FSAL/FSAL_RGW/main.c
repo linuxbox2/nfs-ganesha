@@ -344,6 +344,15 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 		goto error_detach;
 	}
 
+	if (rgw_register_update(export->rgw_fs, rgw_fs_update,
+				up_ops->up_fsal_export,
+				RGW_REG_UPDATE_FLAG_NONE) != 0) {
+		LogCrit(COMPONENT_FSAL, "Unable to register updates for %s.",
+			CTX_FULLPATH(op_ctx));
+		status.major = ERR_FSAL_SERVERFAULT;
+		goto error_detach;
+	}
+
 	export->export.fsal = module_in;
 
 	LogDebug(COMPONENT_FSAL, "RGW module export %s.", CTX_FULLPATH(op_ctx));

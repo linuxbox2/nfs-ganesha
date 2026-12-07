@@ -195,4 +195,6 @@ struct state_t *rgw_alloc_state(struct fsal_export *exp_hdl,
 				enum state_type state_type,
 				struct state_t *related_state);
 void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk);
+void rgw_fs_update(void *handle, struct rgw_fh_hk fh_hk, const struct stat *st,
+		   uint64_t change);
 #endif /* !FSAL_RGW_INTERNAL_INTERNAL */

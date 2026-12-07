@@ -93,3 +93,52 @@ void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk)
 			 fh_hk.bucket, fh_hk.object);
 	}
 }
+
+/**
+ * @brief Update an inode's cached attributes (dispatch upcall)
+ *
+ * librgw's own change to an object (an FSIO publish, FSIO design §4.6,
+ * A.6), with the attributes rgw_getattr2() now returns:  mdcache installs
+ * them without asking, the publishing gateway's change value and times
+ * aliased as its clients last saw them.  mdcache applies nothing to an
+ * entry whose attributes it does not trust, its next GETATTR asking.
+ *
+ * @param[in] handle The export registered, the stacked export over ours
+ * @param[in] fh_hk  The object updated
+ * @param[in] st     Its attributes
+ * @param[in] change Its change value, 0 for none
+ */
+
+void rgw_fs_update(void *handle, struct rgw_fh_hk fh_hk, const struct stat *st,
+		   uint64_t change)
+{
+	struct fsal_export *export = (struct fsal_export *)handle;
+	const struct fsal_up_vector *up_ops;
+	struct gsh_buffdesc fh_desc = { .addr = &fh_hk,
+					.len = sizeof(struct rgw_fh_hk) };
+	struct fsal_attrlist attrs;
+	fsal_status_t status;
+
+	if (!export || !export->up_ops) {
+		LogMajor(COMPONENT_FSAL_UP, "up/update: no export or up ops");
+		return;
+	}
+	up_ops = export->up_ops;
+
+	fsal_prepare_attrs(&attrs, 0);
+	rgw2fsal_attributes(st, change, &attrs);
+	/* what an update may not change */
+	FSAL_UNSET_MASK(attrs.valid_mask,
+			ATTR_TYPE | ATTR_FSID | ATTR_FILEID | ATTR_RAWDEV);
+
+	/* ERR_FSAL_INVAL:  nothing changed, mdcache stops trusting the entry
+	 * and its next GETATTR asks */
+	status = up_ops->update(up_ops, &fh_desc, &attrs, fsal_up_update_null);
+	if (FSAL_IS_ERROR(status) && status.major != ERR_FSAL_INVAL) {
+		LogMajor(COMPONENT_FSAL_UP,
+			 "up/update: error updating fh_hk %" PRIu64 ":%" PRIu64
+			 ":  %s",
+			 fh_hk.bucket, fh_hk.object, msg_fsal_err(status.major));
+	}
+	fsal_release_attrs(&attrs);
+}
