@@ -1882,6 +1882,49 @@ out:
  * @param[in] ops Handle operations vector
  */
 
+/**
+ * @brief The overwrite access check's identity (FSIO)
+ *
+ * While an unpublished overwrite of the object's published content is
+ * under way, readers of that content must also be allowed by the owner,
+ * group and mode it began under;  librgw reports none to the handle that
+ * writes it.  Raw:  the export's view is not applied.
+ */
+static fsal_status_t rgw_fsal_access_restriction(struct fsal_obj_handle *obj_hdl,
+						 struct fsal_attrlist *ids_out,
+						 bool *applies)
+{
+	struct rgw_export *export =
+		container_of(op_ctx->fsal_export, struct rgw_export, export);
+	struct rgw_handle *handle =
+		container_of(obj_hdl, struct rgw_handle, handle);
+	struct rgw_overwrite_identity id;
+	int rc;
+
+	*applies = false;
+	rc = rgw_get_overwrite_identity(export->rgw_fs, handle->rgw_fh, &id,
+					RGW_OVERWRITE_FLAG_NONE);
+	if (rc < 0)
+		return rgw2fsal_error(rc);
+	if (rc == 0)
+		return fsalstat(ERR_FSAL_NO_ERROR, 0);
+
+	*applies = true;
+	if (id.mask & RGW_OVERWRITE_UID) {
+		ids_out->owner = id.uid;
+		FSAL_SET_MASK(ids_out->valid_mask, ATTR_OWNER);
+	}
+	if (id.mask & RGW_OVERWRITE_GID) {
+		ids_out->group = id.gid;
+		FSAL_SET_MASK(ids_out->valid_mask, ATTR_GROUP);
+	}
+	if (id.mask & RGW_OVERWRITE_MODE) {
+		ids_out->mode = unix2fsal_mode(id.mode);
+		FSAL_SET_MASK(ids_out->valid_mask, ATTR_MODE);
+	}
+	return fsalstat(ERR_FSAL_NO_ERROR, 0);
+}
+
 void handle_ops_init(struct fsal_obj_ops *ops)
 {
 	fsal_default_obj_ops_init(ops);
@@ -1913,4 +1956,5 @@ void handle_ops_init(struct fsal_obj_ops *ops)
 	ops->commit2 = rgw_fsal_commit2;
 	ops->setattr2 = rgw_fsal_setattr2;
 	ops->close2 = rgw_fsal_close2;
+	ops->access_restriction = rgw_fsal_access_restriction;
 }

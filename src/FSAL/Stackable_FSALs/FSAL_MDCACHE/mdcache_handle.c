@@ -606,6 +606,86 @@ static fsal_status_t mdcache_readdir(struct fsal_obj_handle *dir_hdl,
  *
  * @return FSAL status.
  */
+/**
+ * @brief Apply a sub-FSAL's access restriction
+ *
+ * For a sub-FSAL that declares fso_access_restriction:  when its
+ * access_restriction() reports another identity for this object, read and
+ * execute access must be allowed by it too, judged by the same mode
+ * evaluator as the object's own attributes;  the results intersect.
+ * Write and other bits come from the object's attributes alone.
+ *
+ * @param[in]     entry       The object
+ * @param[in]     access_type Access requested
+ * @param[in,out] allowed     As fsal_test_access() left it, narrowed
+ * @param[in,out] denied      As fsal_test_access() left it, widened
+ * @param[in]     status      fsal_test_access()'s result
+ *
+ * @return FSAL status.
+ */
+static fsal_status_t mdcache_access_restricted(mdcache_entry_t *entry,
+					       fsal_accessflags_t access_type,
+					       fsal_accessflags_t *allowed,
+					       fsal_accessflags_t *denied,
+					       fsal_status_t status)
+{
+	struct fsal_export *sub_export = op_ctx->fsal_export->sub_export;
+	const fsal_accessflags_t rx = FSAL_MODE_MASK(access_type) &
+				      (FSAL_R_OK | FSAL_X_OK);
+	fsal_accessflags_t r_allowed = 0, r_denied = 0;
+	struct fsal_attrlist ids;
+	fsal_status_t rstatus;
+	bool applies = false;
+	bool restricts = false;
+
+	if (rx == 0 ||
+	    (FSAL_IS_ERROR(status) && status.major != ERR_FSAL_ACCESS))
+		return status;
+
+	subcall(restricts = sub_export->exp_ops.fs_supports(
+			sub_export, fso_access_restriction));
+	if (!restricts)
+		return status;
+
+	fsal_prepare_attrs(&ids, 0);
+	subcall(rstatus = entry->sub_handle->obj_ops->access_restriction(
+			entry->sub_handle, &ids, &applies));
+
+	if (FSAL_IS_ERROR(rstatus) || !applies) {
+		fsal_release_attrs(&ids);
+		return FSAL_IS_ERROR(rstatus) ? rstatus : status;
+	}
+
+	/* absent members are the object's own */
+	PTHREAD_RWLOCK_rdlock(&entry->attr_lock);
+	ids.type = entry->attrs.type;
+	if (!FSAL_TEST_MASK(ids.valid_mask, ATTR_OWNER))
+		ids.owner = entry->attrs.owner;
+	if (!FSAL_TEST_MASK(ids.valid_mask, ATTR_GROUP))
+		ids.group = entry->attrs.group;
+	if (!FSAL_TEST_MASK(ids.valid_mask, ATTR_MODE))
+		ids.mode = entry->attrs.mode;
+	PTHREAD_RWLOCK_unlock(&entry->attr_lock);
+
+	rstatus = fsal_check_access_mode(&op_ctx->creds, rx, &r_allowed,
+					 &r_denied, &ids);
+	fsal_release_attrs(&ids);
+
+	if (!FSAL_IS_ERROR(rstatus))
+		return status;
+
+	LogDebug(COMPONENT_FSAL,
+		 "access restricted by the FSAL's identity:  denied 0x%x",
+		 r_denied);
+
+	if (allowed != NULL)
+		*allowed &= ~r_denied;
+	if (denied != NULL)
+		*denied |= r_denied;
+
+	return fsalstat(ERR_FSAL_ACCESS, 0);
+}
+
 static fsal_status_t mdcache_test_access(struct fsal_obj_handle *obj_hdl,
 					 fsal_accessflags_t access_type,
 					 fsal_accessflags_t *allowed,
@@ -614,13 +694,17 @@ static fsal_status_t mdcache_test_access(struct fsal_obj_handle *obj_hdl,
 {
 	mdcache_entry_t *entry =
 		container_of(obj_hdl, mdcache_entry_t, obj_handle);
+	fsal_status_t status;
 
 	if (owner_skip && entry->attrs.owner == op_ctx->creds.caller_uid &&
 	    mdcache_param.use_cached_owner_on_owner_override)
-		return fsalstat(ERR_FSAL_NO_ERROR, 0);
+		status = fsalstat(ERR_FSAL_NO_ERROR, 0);
+	else
+		status = fsal_test_access(obj_hdl, access_type, allowed,
+					  denied, owner_skip);
 
-	return fsal_test_access(obj_hdl, access_type, allowed, denied,
-				owner_skip);
+	return mdcache_access_restricted(entry, access_type, allowed, denied,
+					 status);
 }
 
 /**

@@ -693,7 +693,7 @@ fsal_check_access_acl(struct user_cred *creds, fsal_aceperm_t v4mask,
  * @return ERR_FSAL_NO_ERROR or ERR_FSAL_ACCESS
  */
 
-static fsal_status_t fsal_check_access_no_acl(
+fsal_status_t fsal_check_access_mode(
 	struct user_cred *creds, fsal_accessflags_t access_type,
 	fsal_accessflags_t *allowed, fsal_accessflags_t *denied,
 	struct fsal_attrlist *p_object_attributes)
@@ -860,9 +860,9 @@ fsal_status_t fsal_test_access(struct fsal_obj_handle *obj_hdl,
 					       FSAL_ACE4_MASK(access_type),
 					       allowed, denied, &attrs);
 	} else { /* fall back to use mode to check access. */
-		status = fsal_check_access_no_acl(&op_ctx->creds,
-						  FSAL_MODE_MASK(access_type),
-						  allowed, denied, &attrs);
+		status = fsal_check_access_mode(&op_ctx->creds,
+						FSAL_MODE_MASK(access_type),
+						allowed, denied, &attrs);
 	}
 
 out:

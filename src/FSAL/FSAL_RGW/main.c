@@ -73,6 +73,8 @@ struct rgw_fsal_module
 				   .compute_readdir_cookie = true,
 				   .whence_is_name = true,
 				   .expire_time_parent = -1,
+				   /* FSIO's overwrite access check */
+				   .access_restriction = true,
 #ifdef USE_FSAL_RGW_XATTRS
 				   .xattr_support = true,
 #endif

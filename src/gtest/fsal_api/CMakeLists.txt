@@ -500,3 +500,24 @@ target_link_libraries(test_xattr_access
 # libstdc++'s originals, never constructed (-fPIE alone still copies)
 set_target_properties(test_xattr_access PROPERTIES COMPILE_FLAGS
   "${UNITTEST_CXX_FLAGS} -fPIC" LINK_FLAGS "-pie")
+
+
+set(test_access_restriction_SRCS
+  test_access_restriction.cc
+  )
+
+add_executable(test_access_restriction
+  ${test_access_restriction_SRCS})
+add_sanitizers(test_access_restriction)
+
+target_link_libraries(test_access_restriction
+  ganesha_nfsd
+  ${LIBTIRPC_LIBRARIES}
+  ${UNITTEST_LIBS}
+  ${LTTNG_LIBRARIES}
+  ${LTTNG_CTL_LIBRARIES}
+  ${GPERFTOOLS_LIBRARIES}
+  )
+# no copy relocations, as test_xattr_access
+set_target_properties(test_access_restriction PROPERTIES COMPILE_FLAGS
+  "${UNITTEST_CXX_FLAGS} -fPIC" LINK_FLAGS "-pie")

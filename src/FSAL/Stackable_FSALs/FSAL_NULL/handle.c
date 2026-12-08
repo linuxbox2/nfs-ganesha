@@ -665,6 +665,28 @@ static bool nullfs_is_referral(struct fsal_obj_handle *obj_hdl,
 	return result;
 }
 
+static fsal_status_t nullfs_access_restriction(struct fsal_obj_handle *obj_hdl,
+					       struct fsal_attrlist *ids_out,
+					       bool *applies)
+{
+	struct nullfs_fsal_obj_handle *hdl =
+		container_of(obj_hdl, struct nullfs_fsal_obj_handle,
+			     obj_handle);
+
+	struct nullfs_fsal_export *export =
+		container_of(op_ctx->fsal_export, struct nullfs_fsal_export,
+			     export);
+	fsal_status_t status;
+
+	/* calling subfsal method */
+	op_ctx->fsal_export = export->export.sub_export;
+	status = hdl->sub_handle->obj_ops->access_restriction(hdl->sub_handle,
+							      ids_out, applies);
+	op_ctx->fsal_export = &export->export;
+
+	return status;
+}
+
 void nullfs_handle_ops_init(struct fsal_obj_ops *ops)
 {
 	fsal_default_obj_ops_init(ops);
@@ -711,6 +733,7 @@ void nullfs_handle_ops_init(struct fsal_obj_ops *ops)
 	ops->remove_extattr_by_name = nullfs_remove_extattr_by_name;
 
 	ops->is_referral = nullfs_is_referral;
+	ops->access_restriction = nullfs_access_restriction;
 }
 
 /* export methods that create object handles

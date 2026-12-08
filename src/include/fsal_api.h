@@ -357,7 +357,7 @@ extern struct gsh_refstr *no_export;
  * rules), increment the minor version
  */
 
-#define FSAL_MINOR_VERSION 0
+#define FSAL_MINOR_VERSION 1
 
 /* Forward references for object methods */
 
@@ -2908,6 +2908,28 @@ struct fsal_obj_ops {
 
 	bool (*is_referral)(struct fsal_obj_handle *obj_hdl,
 			    struct fsal_attrlist *attrs, bool cache_attrs);
+
+	/**
+ * @brief An additional identity read and execute access must satisfy
+ *
+ * For an FSAL that declares fso_access_restriction:  whether, for the
+ * caller op_ctx describes, read and execute access to this object must
+ * also be allowed by another owner, group and mode than its attributes
+ * show -- for instance, while content those attributes no longer
+ * describe is still served.  MDCACHE evaluates them as it evaluates the
+ * object's own, for read and execute only, and intersects the results.
+ *
+ * @param[in]  obj_hdl  The object
+ * @param[out] ids_out  When it applies:  owner, group and mode, each
+ *                      present by valid_mask (ATTR_OWNER, ATTR_GROUP,
+ *                      ATTR_MODE);  an absent one is the object's own
+ * @param[out] applies  Whether one applies
+ *
+ * @return FSAL status.
+ */
+	fsal_status_t (*access_restriction)(struct fsal_obj_handle *obj_hdl,
+					    struct fsal_attrlist *ids_out,
+					    bool *applies);
 
 	/**@{*/
 

@@ -663,6 +663,7 @@ typedef enum enum_fsal_fsinfo_options {
 	fso_xattr_support,
 	fso_allocate_own_read_buffer,
 	fso_preserve_unlinked,
+	fso_access_restriction,
 } fsal_fsinfo_options_t;
 
 /* The largest maxread and maxwrite value */
@@ -730,6 +731,9 @@ typedef struct fsal_staticfsinfo_t {
 				       set this to -1. Else set it to some
 				       positive value. Defaults to -1. */
 	bool preserve_unlinked; /*< FSAL preserves unlinked files */
+	bool access_restriction; /*< FSAL may restrict read and execute
+				  *  access by an additional identity
+				  *  (access_restriction()) */
 	enum fsal_readdir_mode readdir_mode; /*< Supported readdir modes */
 } fsal_staticfsinfo_t;
 

@@ -1529,6 +1529,17 @@ static bool is_referral(struct fsal_obj_handle *obj_hdl,
 	return false;
 }
 
+/* access_restriction
+ * default case none applies
+ */
+static fsal_status_t access_restriction(struct fsal_obj_handle *obj_hdl,
+					struct fsal_attrlist *ids_out,
+					bool *applies)
+{
+	*applies = false;
+	return fsalstat(ERR_FSAL_NO_ERROR, 0);
+}
+
 /* Default fsal handle object method vector.
  * copied to allocated vector at register time
  */
@@ -1588,6 +1599,7 @@ struct fsal_obj_ops def_handle_ops = {
 	.close2 = close2,
 	.copy_file_range = default_copy_file_range,
 	.is_referral = is_referral,
+	.access_restriction = access_restriction,
 };
 
 /* fsal_pnfs_ds common methods */

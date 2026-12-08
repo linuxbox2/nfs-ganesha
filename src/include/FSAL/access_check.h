@@ -37,6 +37,15 @@ fsal_status_t fsal_test_access(struct fsal_obj_handle *obj_hdl,
 			       fsal_accessflags_t *allowed,
 			       fsal_accessflags_t *denied, bool owner_skip);
 
+/* the mode-bit evaluator fsal_test_access() uses with no ACL:  for an
+ * FSAL's access_restriction() identity too (MDCACHE), so both are judged
+ * by the same rules */
+fsal_status_t fsal_check_access_mode(struct user_cred *creds,
+				     fsal_accessflags_t access_type,
+				     fsal_accessflags_t *allowed,
+				     fsal_accessflags_t *denied,
+				     struct fsal_attrlist *p_object_attributes);
+
 int display_fsal_v4mask(struct display_buffer *dspbuf, fsal_aceperm_t v4mask,
 			bool is_dir);
 
