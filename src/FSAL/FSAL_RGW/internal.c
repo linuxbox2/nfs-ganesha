@@ -62,6 +62,11 @@ fsal_status_t rgw2fsal_error(const int rgw_errorcode)
 		status.major = ERR_FSAL_NO_ERROR;
 		break;
 
+	case RGW_ERR_SHARE_DENIED:
+		/* another gateway's share deny (librgw 1.7) */
+		status.major = ERR_FSAL_SHARE_DENIED;
+		break;
+
 	case EPERM:
 		status.major = ERR_FSAL_PERM;
 		break;

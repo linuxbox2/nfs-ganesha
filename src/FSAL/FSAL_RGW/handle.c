@@ -499,7 +499,8 @@ static fsal_status_t rgw_reopen_func(struct fsal_obj_handle *obj_hdl,
 				       &my_fd->fd, NULL, posix_flags,
 				       RGW_OPEN_FLAG_V3);
 	} else if (my_fd->fd != NULL && fsal_fd->openflags != FSAL_O_CLOSED) {
-		rc = rgw_reopen2(my_fd->fd, posix_flags, RGW_OPEN_FLAG_NONE);
+		rc = rgw_reopen2(my_fd->fd, posix_flags,
+				 rgw_deny_flags(openflags));
 	} else {
 		if (my_fd->fd != NULL) {
 			/* closed:  a new record */
@@ -507,7 +508,7 @@ static fsal_status_t rgw_reopen_func(struct fsal_obj_handle *obj_hdl,
 			my_fd->fd = NULL;
 		}
 		rc = rgw_open2(export->rgw_fs, handle->rgw_fh, &my_fd->fd, NULL,
-			       posix_flags, RGW_OPEN_FLAG_NONE);
+			       posix_flags, rgw_deny_flags(openflags));
 	}
 	if (rc < 0)
 		return rgw2fsal_error(rc);
@@ -950,7 +951,9 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 	/* the file:  obj_hdl, or the one created */
 	struct rgw_handle *obj = handle;
 	struct rgw_file_handle *rgw_fh = handle->rgw_fh;
-	const uint32_t oflags = state ? RGW_OPEN_FLAG_NONE : RGW_OPEN_FLAG_V3;
+	/* a state's open carries its share denies (§7.5);  the global none */
+	const uint32_t oflags = state ? rgw_deny_flags(openflags)
+				      : RGW_OPEN_FLAG_V3;
 	struct rgw_open_args args;
 	struct fsal_attrlist verifier_attr;
 	struct stat st_in, st;

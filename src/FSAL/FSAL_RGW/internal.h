@@ -183,6 +183,18 @@ struct state_t *rgw_alloc_state(struct fsal_export *exp_hdl,
 				enum state_type state_type,
 				struct state_t *related_state);
 void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk);
+
+/* ganesha's share denies as librgw's (FSIO_LOCKING_DESIGN.md §7.5), one
+ * for one */
+static inline uint32_t rgw_deny_flags(fsal_openflags_t openflags)
+{
+	return ((openflags & FSAL_O_DENY_READ) ? RGW_OPEN_FLAG_DENY_READ : 0) |
+	       ((openflags & FSAL_O_DENY_WRITE) ? RGW_OPEN_FLAG_DENY_WRITE :
+						   0) |
+	       ((openflags & FSAL_O_DENY_WRITE_MAND) ?
+			RGW_OPEN_FLAG_DENY_WRITE_MAND :
+			0);
+}
 int rgw_fs_lock_event(void *arg, const struct rgw_lock_event *ev);
 void rgw_fs_update(void *handle, struct rgw_fh_hk fh_hk, const struct stat *st,
 		   uint64_t change);
