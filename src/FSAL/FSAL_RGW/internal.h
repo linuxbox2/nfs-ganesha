@@ -128,8 +128,8 @@ struct rgw_state_fd {
 	/** MUST follow state:  commonlib finds a state's fd at state + 1.
 	 *  SHARE, NLM_SHARE, 9P_FID:  the open;  DELEG:  the delegation's own
 	 *  open, which rgw_deleg names and whose close returns it, and which
-	 *  carries the delegation's i/o once its open state is gone (a write
-	 *  delegation is a kind of write open) */
+	 *  carries the delegation's i/o once its open state is gone;  a write
+	 *  delegation's a write open from the grant */
 	struct rgw_fd rgw_fd;
 };
 

@@ -1561,11 +1561,17 @@ static fsal_status_t rgw_fsal_lease_op2(struct fsal_obj_handle *obj_hdl,
 		return fsalstat(ERR_FSAL_INVAL, 0);
 	}
 
-	/* the delegation's own open, read until a write comes through it
-	 * (fsal_start_io reopens it then), which rgw_deleg names */
+	/* the delegation's own open, which rgw_deleg names:  a write
+	 * delegation's is a write open from the grant, a forward proposal
+	 * bound to the content as of now, which an S3 PUT passes and the
+	 * return publishes if the client wrote (FSIO_LOCKING_DESIGN.md
+	 * §6.3);  a read delegation's reads */
 	fsal_start_fd_work_no_reclaim(fsal_fd);
 	if (fsal_fd->openflags == FSAL_O_CLOSED) {
-		status = rgw_reopen_func(obj_hdl, FSAL_O_READ, fsal_fd);
+		status = rgw_reopen_func(obj_hdl,
+					 type == RGW_DELEG_WRITE ? FSAL_O_RDWR
+								 : FSAL_O_READ,
+					 fsal_fd);
 		if (FSAL_IS_ERROR(status))
 			goto out;
 		insert_fd_lru(fsal_fd);
