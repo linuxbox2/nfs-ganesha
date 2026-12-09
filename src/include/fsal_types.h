@@ -664,6 +664,7 @@ typedef enum enum_fsal_fsinfo_options {
 	fso_allocate_own_read_buffer,
 	fso_preserve_unlinked,
 	fso_access_restriction,
+	fso_persistent_opens,
 } fsal_fsinfo_options_t;
 
 /* The largest maxread and maxwrite value */
@@ -734,6 +735,11 @@ typedef struct fsal_staticfsinfo_t {
 	bool access_restriction; /*< FSAL may restrict read and execute
 				  *  access by an additional identity
 				  *  (access_restriction()) */
+	bool persistent_opens; /*< FSAL's opens are records whose close
+				*  commits:  no global fd LRU or fd limits,
+				*  no temporary fds, no Close_Fast;  a
+				*  delegation's i/o without its open uses
+				*  the delegation's own fd */
 	enum fsal_readdir_mode readdir_mode; /*< Supported readdir modes */
 } fsal_staticfsinfo_t;
 
@@ -974,6 +980,9 @@ struct fsal_fd {
 	uint32_t lru_reclaim;
 	/** Type of fd */
 	enum fsal_fd_type fd_type;
+	/** A global fd of a persistent_opens FSAL:  not on the LRU, not
+	 *  counted */
+	bool persistent;
 };
 
 /* FSAL_FD_TEMP initializer, the work_mutex, io_work_cond, and fd_work_cond are

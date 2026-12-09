@@ -1754,9 +1754,24 @@ void fd_lru_run(struct fridgethr_context *ctx)
  *
  */
 
+/**
+ * @brief Whether the export the request is on declares fso_persistent_opens
+ *
+ * Such an FSAL's opens are records whose close commits (FSAL_RGW:  closing
+ * the last write open publishes), so the fd machinery never closes one for
+ * its own reasons.  op_ctx's export is the live one;  an fsal_fd's may be
+ * stale (reopen_fsal_fd()).
+ */
+static inline bool persistent_opens(void)
+{
+	return op_ctx != NULL && op_ctx->fsal_export != NULL &&
+	       op_ctx->fsal_export->exp_ops.fs_supports(op_ctx->fsal_export,
+							fso_persistent_opens);
+}
+
 void bump_fd_lru(struct fsal_fd *fsal_fd)
 {
-	if (fsal_fd->fd_type == FSAL_FD_GLOBAL) {
+	if (fsal_fd->fd_type == FSAL_FD_GLOBAL && !fsal_fd->persistent) {
 		PTHREAD_MUTEX_lock(&fsal_fd_mutex);
 
 		glist_del(&fsal_fd->fd_lru);
@@ -1794,6 +1809,11 @@ void insert_fd_lru(struct fsal_fd *fsal_fd)
 		assert(fsal_fd->fd_type < FSAL_FD_GLOBAL);
 		break;
 	case FSAL_FD_GLOBAL:
+		if (persistent_opens()) {
+			/* never reaped, so neither listed nor counted */
+			fsal_fd->persistent = true;
+			break;
+		}
 		atomic_inc_int32_t(&fsal_fd_global_counter);
 		bump_fd_lru(fsal_fd);
 		break;
@@ -1832,6 +1852,10 @@ void remove_fd_lru(struct fsal_fd *fsal_fd)
 		assert(fsal_fd->fd_type < FSAL_FD_GLOBAL);
 		break;
 	case FSAL_FD_GLOBAL:
+		if (fsal_fd->persistent) {
+			fsal_fd->persistent = false;
+			break;
+		}
 		count = atomic_dec_int32_t(&fsal_fd_global_counter);
 
 		if (count < 0) {
@@ -2323,9 +2347,11 @@ static inline bool cant_reopen(struct fsal_fd *fsal_fd, bool may_open,
 			       bool may_reopen)
 {
 	int32_t open_fds = atomic_fetch_int32_t(&fsal_fd_global_counter);
+	/* the fd limits govern only fds the LRU may reap */
+	bool limited = fsal_fd->fd_type == FSAL_FD_GLOBAL &&
+		       !persistent_opens();
 
-	if (fsal_fd->fd_type == FSAL_FD_GLOBAL &&
-	    open_fds >= fd_lru_state.fds_hard_limit) {
+	if (limited && open_fds >= fd_lru_state.fds_hard_limit) {
 		LogAtLevel(COMPONENT_FSAL,
 			   atomic_fetch_uint32_t(&fd_lru_state.fd_state) !=
 					   FD_LIMIT
@@ -2342,8 +2368,7 @@ static inline bool cant_reopen(struct fsal_fd *fsal_fd, bool may_open,
 		return true;
 	}
 
-	if (fsal_fd->fd_type == FSAL_FD_GLOBAL &&
-	    open_fds >= fd_lru_state.fds_hiwat) {
+	if (limited && open_fds >= fd_lru_state.fds_hiwat) {
 		LogAtLevel(COMPONENT_FSAL,
 			   atomic_fetch_uint32_t(&fd_lru_state.fd_state) ==
 					   FD_LOW
@@ -2389,7 +2414,7 @@ fsal_status_t wait_to_start_io(struct fsal_obj_handle *obj_hdl,
 
 	int32_t open_fds = atomic_fetch_int32_t(&fsal_fd_global_counter);
 
-	if (fsal_fd->fd_type == FSAL_FD_GLOBAL &&
+	if (fsal_fd->fd_type == FSAL_FD_GLOBAL && !persistent_opens() &&
 	    open_fds >= fd_lru_state.fds_hard_limit) {
 		LogAtLevel(COMPONENT_FSAL,
 			   atomic_fetch_uint32_t(&fd_lru_state.fd_state) !=
@@ -2683,6 +2708,10 @@ fsal_status_t fsal_start_global_io(struct fsal_fd **out_fd,
 {
 	fsal_status_t status = { ERR_FSAL_NO_ERROR, 0 };
 	bool open_any = openflags == FSAL_O_ANY;
+	/* fso_persistent_opens:  every i/o on the global fd, opened if need
+	 * be;  a temporary fd would be an open, and its close a commit, per
+	 * i/o */
+	bool persistent = persistent_opens();
 
 	if (!open_any && share != NULL) {
 		status = check_share_conflict_and_update_locked(
@@ -2695,6 +2724,23 @@ fsal_status_t fsal_start_global_io(struct fsal_fd **out_fd,
 				fsal_err_txt(status));
 			return status;
 		}
+	}
+
+	if (persistent) {
+		fsal_openflags_t mode = open_any ? FSAL_O_READ : openflags;
+
+		do {
+			status = wait_to_start_io(obj_hdl, my_fd, mode, true,
+						  true);
+		} while (status.major == ERR_FSAL_DELAY);
+
+		if (!FSAL_IS_ERROR(status)) {
+			*out_fd = my_fd;
+			return status;
+		}
+		LogDebug(COMPONENT_FSAL, "wait_to_start_io failed with %s",
+			 fsal_err_txt(status));
+		goto out_fail;
 	}
 
 	if (close_fast)
@@ -2729,6 +2775,7 @@ skip_global_fd:
 			 fsal_err_txt(status));
 	}
 
+out_fail:
 	/* Can't proceed... */
 	if (!open_any && share != NULL) {
 		/* Release the share reservation now by updating the counters.
@@ -2812,6 +2859,40 @@ fsal_status_t fsal_start_io(struct fsal_fd **out_fd,
 		    deleg->sd_type == OPEN_DELEGATE_READ_ATTRS_DELEG) {
 			openstate = nfs4_State_Get_Pointer(
 				state->state_data.deleg.openstate_key);
+
+			if (persistent_opens()) {
+				/* A delegation is a kind of open:  under a
+				 * write delegation the client opens and
+				 * closes locally, and its writes come with
+				 * the delegation's stateid, often after its
+				 * open is closed.  Without a usable open
+				 * state they use the delegation's own fd,
+				 * opened on demand, whose close at the
+				 * delegation's return commits them;  the
+				 * global's close is the FSAL's to time */
+				if (openstate != NULL) {
+					struct fsal_fd *open_fd =
+						(struct fsal_fd *)(openstate +
+								   1);
+
+					status = wait_to_start_io(obj_hdl,
+								  open_fd,
+								  openflags,
+								  false, false);
+					dec_state_t_ref(openstate);
+					if (FSAL_IS_SUCCESS(status)) {
+						*out_fd = open_fd;
+						return status;
+					}
+				}
+				state_fd = (struct fsal_fd *)(state + 1);
+				status = wait_to_start_io(obj_hdl, state_fd,
+							  openflags, true,
+							  true);
+				if (FSAL_IS_SUCCESS(status))
+					*out_fd = state_fd;
+				return status;
+			}
 
 			if (openstate == NULL) {
 				LogCrit(COMPONENT_FSAL,
