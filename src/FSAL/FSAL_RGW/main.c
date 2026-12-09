@@ -73,6 +73,13 @@ struct rgw_fsal_module
 				   .compute_readdir_cookie = true,
 				   .whence_is_name = true,
 				   .expire_time_parent = -1,
+				   /* librgw's rgw_deleg;  the export's
+				    * Delegations chooses which are granted */
+				   .delegations = FSAL_OPTION_FILE_DELEGATIONS,
+				   /* librgw's last write open's close
+				    * publishes:  no fd LRU, temporary fds or
+				    * Close_Fast */
+				   .persistent_opens = true,
 				   /* FSIO's overwrite access check */
 				   .access_restriction = true,
 #ifdef USE_FSAL_RGW_XATTRS
@@ -350,6 +357,16 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 				up_ops->up_fsal_export,
 				RGW_REG_UPDATE_FLAG_NONE) != 0) {
 		LogCrit(COMPONENT_FSAL, "Unable to register updates for %s.",
+			CTX_FULLPATH(op_ctx));
+		status.major = ERR_FSAL_SERVERFAULT;
+		goto error_detach;
+	}
+
+	if (rgw_register_lock_events(export->rgw_fs, rgw_fs_lock_event,
+				     up_ops->up_fsal_export,
+				     RGW_REG_LOCK_EVENTS_FLAG_NONE) != 0) {
+		LogCrit(COMPONENT_FSAL,
+			"Unable to register lock events for %s.",
 			CTX_FULLPATH(op_ctx));
 		status.major = ERR_FSAL_SERVERFAULT;
 		goto error_detach;

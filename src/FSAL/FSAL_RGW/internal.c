@@ -202,6 +202,9 @@ int construct_handle(struct rgw_export *export, struct rgw_file_handle *rgw_fh,
 	constructing->handle.obj_ops = &RGWFSM.handle_ops;
 	constructing->handle.fsid = posix2fsal_fsid(st->st_dev);
 	constructing->handle.fileid = st->st_ino;
+	if (constructing->handle.type == REGULAR_FILE)
+		init_fsal_fd(&constructing->fd.fsal_fd, FSAL_FD_GLOBAL,
+			     op_ctx->fsal_export);
 
 	constructing->export = export;
 
@@ -212,6 +215,8 @@ int construct_handle(struct rgw_export *export, struct rgw_file_handle *rgw_fh,
 
 void deconstruct_handle(struct rgw_handle *obj)
 {
+	if (obj->handle.type == REGULAR_FILE)
+		destroy_fsal_fd(&obj->fd.fsal_fd);
 	fsal_obj_handle_fini(&obj->handle, true);
 	gsh_free(obj, MEM_COMP_FSAL);
 }

@@ -41,6 +41,7 @@
 #include "internal.h"
 #include "nfs_exports.h"
 #include "FSAL/fsal_commonlib.h"
+#include "fridgethr.h"
 
 /**
  * @brief Invalidate an inode (dispatch upcall)
@@ -108,6 +109,53 @@ void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk)
  * @param[in] st     Its attributes
  * @param[in] change Its change value, 0 for none
  */
+
+/**
+ * @brief A lock or delegation event from librgw (FSIO_LOCKING_DESIGN.md
+ * §7.6)
+ *
+ * RECALL:  another gateway's open, or an S3 PUT, conflicts with a
+ * delegation this gateway granted on the file;  ganesha recalls the
+ * file's delegations from their clients, queued, as librgw asks.  The
+ * client's DELEGRETURN, or ganesha's revoke, returns it through
+ * lease_op2.  GRANT:  no lock is queued yet.
+ *
+ * @param[in] arg The export registered, the stacked export over ours
+ * @param[in] ev  The event
+ *
+ * @return 0 taken;  -ENOENT, librgw releases it
+ */
+
+int rgw_fs_lock_event(void *arg, const struct rgw_lock_event *ev)
+{
+	struct fsal_export *export = (struct fsal_export *)arg;
+	struct rgw_fh_hk fh_hk = ev->fh_hk;
+	struct gsh_buffdesc fh_desc = { .addr = &fh_hk,
+					.len = sizeof(struct rgw_fh_hk) };
+	fsal_status_t status;
+
+	if (ev->event != RGW_LOCK_EVENT_RECALL)
+		return -ENOENT;
+	if (!export || !export->up_ops) {
+		LogMajor(COMPONENT_FSAL_UP, "up/recall: no export or up ops");
+		return -ENOENT;
+	}
+	LogDebug(COMPONENT_FSAL_UP,
+		 "up/recall: client %" PRIu64 "'s delegation on fh_hk %" PRIu64
+		 ":%" PRIu64,
+		 ev->client_id, fh_hk.bucket, fh_hk.object);
+	status = up_async_delegrecall(general_fridge, export->up_ops, &fh_desc,
+				      NULL, NULL);
+	if (FSAL_IS_ERROR(status)) {
+		LogMajor(COMPONENT_FSAL_UP,
+			 "up/recall: cannot queue the recall on fh_hk %" PRIu64
+			 ":%" PRIu64 ":  %s",
+			 fh_hk.bucket, fh_hk.object,
+			 msg_fsal_err(status.major));
+		return -ENOENT;
+	}
+	return 0;
+}
 
 void rgw_fs_update(void *handle, struct rgw_fh_hk fh_hk, const struct stat *st,
 		   uint64_t change)

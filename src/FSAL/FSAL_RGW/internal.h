@@ -88,21 +88,20 @@ struct rgw_export {
 };
 
 /**
- * A native librgw open.  The handle holds the v3 global open;  each
- * NFSv4 open state holds its own.
+ * A librgw open in ganesha's fd model, which FSAL_RGW declares
+ * fso_persistent_opens:  commonlib never closes one for its own reasons.
  *
- * fd is librgw's open record.  NULL means librgw was never opened for
- * this.  The global fd, once set, stays valid for the handle's
- * lifetime:  librgw finalizes and re-establishes the session behind it.
- * Only release clears it.
- *
- * openflags is Ganesha's view:  the access and deny granted, used for
- * share accounting and status2.  FSAL close() sets the global's to
- * FSAL_O_CLOSED and leaves fd alone.
+ * fd is librgw's open record, NULL until first opened.  The handle's
+ * global fd is librgw's V3 record, the same for every V3 open, valid for
+ * the handle's lifetime:  librgw finalizes and re-establishes the session
+ * behind it, so its close_func changes only ganesha's view.  A state's fd
+ * is a per-open record:  close_func closes it (rgw_close2, which ends the
+ * session and may publish), free_state releases it.
  */
-struct rgw_open {
+struct rgw_fd {
+	/** open and share mode plus fd management;  MUST be first */
+	struct fsal_fd fsal_fd;
 	rgw_open_fd fd;
-	fsal_openflags_t openflags;
 };
 
 /**
@@ -116,34 +115,23 @@ struct rgw_handle {
 	struct rgw_export *export; /*< The first export this handle
 					 *< belongs to */
 	struct fsal_share share;
-	struct rgw_open global; /*< the v3 global open */
+	struct rgw_fd fd; /*< the global (v3) open */
 };
 
 /**
  * The RGW FSAL open state record
  */
 
-struct rgw_open_state {
+struct rgw_state_fd {
 	/** state MUST be first to use default free_state */
 	struct state_t state;
-	struct rgw_open open; /*< SHARE, NLM_SHARE, 9P_FID:  this state's own
-			       *< open;  DELEG will hold its own as well,
-			       *< since a delegation outlives its open */
-	struct rgw_open_state *related; /*< LOCK:  the open state it was
-					 *< created under, ref held */
+	/** MUST follow state:  commonlib finds a state's fd at state + 1.
+	 *  SHARE, NLM_SHARE, 9P_FID:  the open;  DELEG:  the delegation's own
+	 *  open, which rgw_deleg names and whose close returns it, and which
+	 *  carries the delegation's i/o once its open state is gone (a write
+	 *  delegation is a kind of write open) */
+	struct rgw_fd rgw_fd;
 };
-
-/* The open an I/O on (handle, state) uses.  No state:  the global. */
-static inline struct rgw_open *rgw_open_of(struct rgw_handle *handle,
-					   struct state_t *state)
-{
-	struct rgw_open_state *os;
-
-	if (state == NULL)
-		return &handle->global;
-	os = container_of(state, struct rgw_open_state, state);
-	return (os->related != NULL) ? &os->related->open : &os->open;
-}
 
 /**
  * The attributes this FSAL can interpret or supply.
@@ -195,6 +183,7 @@ struct state_t *rgw_alloc_state(struct fsal_export *exp_hdl,
 				enum state_type state_type,
 				struct state_t *related_state);
 void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk);
+int rgw_fs_lock_event(void *arg, const struct rgw_lock_event *ev);
 void rgw_fs_update(void *handle, struct rgw_fh_hk fh_hk, const struct stat *st,
 		   uint64_t change);
 #endif /* !FSAL_RGW_INTERNAL_INTERNAL */
