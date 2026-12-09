@@ -81,6 +81,8 @@ struct delayed_task {
 	void (*func)(void *);
 	/** Argument for delayed task */
 	void *arg;
+	/** Called with arg for a task still queued at shutdown, if set */
+	void (*release)(void *);
 	/** Link in the task list. */
 	LIST_ENTRY(delayed_task) link;
 };
@@ -316,6 +318,9 @@ void delayed_shutdown(void)
 {
 	int rc = -1;
 	struct timespec then;
+	struct delayed_tasklist unrun;
+	struct avltree_node *first;
+	struct delayed_task *task;
 
 	/* Prevent new submissions. */
 	atomic_store_uint8_t(&deny_submission, 1);
@@ -345,9 +350,33 @@ void delayed_shutdown(void)
 			gsh_free(thr, MEM_COMP_FRIDGE);
 		}
 	}
+
+	/* The tasks still queued are never run:  each gives up what its
+	 * argument holds (a delegation recall's context holds references
+	 * on its export and client, which would otherwise outlive the
+	 * export's removal) */
+	LIST_INIT(&unrun);
+	while ((first = avltree_first(&tree)) != NULL) {
+		struct delayed_multi *mul =
+			avltree_container_of(first, struct delayed_multi, node);
+
+		while ((task = LIST_FIRST(&mul->list)) != NULL) {
+			LIST_REMOVE(task, link);
+			LIST_INSERT_HEAD(&unrun, task, link);
+		}
+		avltree_remove(first, &tree);
+		gsh_free(mul, MEM_COMP_FRIDGE);
+	}
 	PTHREAD_MUTEX_unlock(&dle_mtx);
 	PTHREAD_MUTEX_destroy(&dle_mtx);
 	PTHREAD_COND_destroy(&dle_cv);
+
+	while ((task = LIST_FIRST(&unrun)) != NULL) {
+		LIST_REMOVE(task, link);
+		if (task->release != NULL)
+			task->release(task->arg);
+		gsh_free(task, MEM_COMP_FRIDGE);
+	}
 }
 
 /**
@@ -362,6 +391,25 @@ void delayed_shutdown(void)
  */
 
 int delayed_submit(void (*func)(void *), void *arg, nsecs_elapsed_t delay)
+{
+	return delayed_submit_with_release(func, NULL, arg, delay);
+}
+
+/**
+ * @brief Submit a new task, with what to do if it is never run
+ *
+ * @param[in] func    The function to run
+ * @param[in] release Called with arg instead, for a task still queued
+ *                    when the executor stops;  NULL for nothing
+ * @param[in] arg     The argument to run it with
+ * @param[in] delay   The delay in nanoseconds
+ *
+ * @retval 0 on success.
+ * @retval EAGAIN once the executor is stopping;  the caller keeps arg.
+ */
+
+int delayed_submit_with_release(void (*func)(void *), void (*release)(void *),
+				void *arg, nsecs_elapsed_t delay)
 {
 	struct delayed_multi *mul = NULL;
 	struct delayed_task *task = NULL;
@@ -394,6 +442,7 @@ int delayed_submit(void (*func)(void *), void *arg, nsecs_elapsed_t delay)
 		LIST_INIT(&mul->list);
 	}
 	task->func = func;
+	task->release = release;
 	task->arg = arg;
 	LIST_INSERT_HEAD(&mul->list, task, link);
 	if (!first || comparator(&mul->node, first) < 0)

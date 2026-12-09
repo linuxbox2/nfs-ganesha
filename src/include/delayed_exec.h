@@ -57,6 +57,10 @@
 void delayed_start(void);
 void delayed_shutdown(void);
 int delayed_submit(void (*)(void *), void *, nsecs_elapsed_t);
+/* As delayed_submit;  a task still queued when the executor stops is
+ * not run, and release, if not NULL, is called with its arg then */
+int delayed_submit_with_release(void (*)(void *), void (*release)(void *),
+				void *, nsecs_elapsed_t);
 
 #endif /* DELAYED_EXEC_H */
 

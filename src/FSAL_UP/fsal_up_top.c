@@ -1054,6 +1054,13 @@ free_delegrecall_context(struct delegrecall_context *deleg_ctx)
 	gsh_free(deleg_ctx, MEM_COMP_STATE);
 }
 
+/* a recall's delayed task, never run because the executor stopped:  its
+ * context's references go */
+static void release_delegrecall_context(void *ctx)
+{
+	free_delegrecall_context(ctx);
+}
+
 /**
  * @brief Handle the reply to a CB_RECALL
  *
@@ -1353,8 +1360,10 @@ static void delegrevoke_check(void *ctx)
 				     "Not yet revoking the delegation for %s",
 				     str);
 
-		schedule_delegrevoke_check(deleg_ctx, 1);
-		free_drc = false;
+		/* not rescheduled (the executor is stopping):  the context
+		 * goes now */
+		if (schedule_delegrevoke_check(deleg_ctx, 1) == 0)
+			free_drc = false;
 	}
 
 out:
@@ -1418,7 +1427,9 @@ static int schedule_delegrecall_task(struct delegrecall_context *ctx,
 
 	assert(ctx);
 
-	rc = delayed_submit(delegrecall_task, ctx, delay * NS_PER_SEC);
+	rc = delayed_submit_with_release(delegrecall_task,
+					 release_delegrecall_context, ctx,
+					 delay * NS_PER_SEC);
 	if (rc)
 		LogDebug(COMPONENT_THREAD, "delayed_submit failed with rc = %d",
 			 rc);
@@ -1433,7 +1444,9 @@ static int schedule_delegrevoke_check(struct delegrecall_context *ctx,
 
 	assert(ctx);
 
-	rc = delayed_submit(delegrevoke_check, ctx, delay * NS_PER_SEC);
+	rc = delayed_submit_with_release(delegrevoke_check,
+					 release_delegrecall_context, ctx,
+					 delay * NS_PER_SEC);
 	if (rc)
 		LogDebug(COMPONENT_THREAD, "delayed_submit failed with rc = %d",
 			 rc);
