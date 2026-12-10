@@ -58,8 +58,8 @@ struct rgw_fsal_module
 				   .case_preserving = true,
 				   .link_support = false,
 				   .symlink_support = false,
-				   .lock_support = false,
-				   .lock_support_async_block = false,
+				   .lock_support = true,
+				   .lock_support_async_block = true,
 				   .named_attr = true, /* XXX */
 				   .unique_handles = true,
 				   .acl_support = 0,
@@ -279,6 +279,8 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 	}
 
 	export = gsh_calloc(1, sizeof(struct rgw_export), MEM_COMP_EXPORT);
+	PTHREAD_MUTEX_init(&export->blocked_mtx, NULL);
+	glist_init(&export->blocked_locks);
 	fsal_export_init(&export->export);
 	export_ops_init(&export->export.exp_ops);
 
@@ -288,6 +290,7 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 					   export, true, err_type);
 
 		if (rc != 0) {
+			PTHREAD_MUTEX_destroy(&export->blocked_mtx);
 			gsh_free(export, MEM_COMP_EXPORT);
 			return fsalstat(ERR_FSAL_INVAL, 0);
 		}
@@ -405,6 +408,8 @@ error_detach:
 error_umount:
 	(void)rgw_umount(export->rgw_fs, RGW_UMOUNT_FLAG_NONE);
 error:
+	if (export != NULL)
+		PTHREAD_MUTEX_destroy(&export->blocked_mtx);
 	gsh_free(export, MEM_COMP_EXPORT);
 
 	if (initialized)

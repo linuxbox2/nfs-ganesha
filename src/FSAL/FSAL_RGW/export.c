@@ -54,8 +54,16 @@ static void release(struct fsal_export *export_pub)
 		container_of(export_pub, struct rgw_export, export);
 
 	int rc = rgw_umount(export->rgw_fs, RGW_UMOUNT_FLAG_NONE);
+	struct glist_head *glist, *glistn;
 
 	assert(rc == 0);
+	/* librgw delivers nothing after its umount */
+	glist_for_each_safe(glist, glistn, &export->blocked_locks) {
+		glist_del(glist);
+		gsh_free(glist_entry(glist, struct rgw_blocked_lock, list),
+			 MEM_COMP_FSAL);
+	}
+	PTHREAD_MUTEX_destroy(&export->blocked_mtx);
 	deconstruct_handle(export->root);
 	export->rgw_fs = NULL;
 	export->root = NULL;

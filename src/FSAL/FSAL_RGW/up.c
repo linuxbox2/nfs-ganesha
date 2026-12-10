@@ -111,6 +111,52 @@ void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk)
  */
 
 /**
+ * @brief A queued blocking lock granted, or (NFSv4's, polled) available
+ * (FSIO_LOCKING_DESIGN.md §7.2)
+ *
+ * The cookie is the blocked lock lock_op2 listed;  librgw delivers its
+ * event only while it is pending -- not after its CANCEL or its fd's
+ * close -- so it is live here.  Off the list, it goes to ganesha's
+ * lock_grant or lock_avail, queued;  a grant not queued, librgw releases.
+ *
+ * @return 0 taken;  -ENOENT, not taken
+ */
+static int rgw_lock_granted(struct fsal_export *export,
+			    const struct rgw_lock_event *ev)
+{
+	struct rgw_blocked_lock *bl = ev->cookie;
+	struct gsh_buffdesc fh_desc;
+	fsal_status_t status;
+
+	PTHREAD_MUTEX_lock(&bl->export->blocked_mtx);
+	glist_del(&bl->list);
+	PTHREAD_MUTEX_unlock(&bl->export->blocked_mtx);
+	fh_desc.addr = &bl->fh_hk;
+	fh_desc.len = sizeof(struct rgw_fh_hk);
+	LogDebug(COMPONENT_FSAL_UP,
+		 "up/grant: [%" PRIu64 ", +%" PRIu64 ") on fh_hk %" PRIu64
+		 ":%" PRIu64,
+		 bl->lock.lock_start, bl->lock.lock_length, bl->fh_hk.bucket,
+		 bl->fh_hk.object);
+	/* each copies the file key and the lock */
+	if (ev->event == RGW_LOCK_EVENT_AVAILABLE)
+		status = up_async_lock_avail(general_fridge, export->up_ops,
+					     &fh_desc, bl->owner, &bl->lock,
+					     NULL, NULL);
+	else
+		status = up_async_lock_grant(general_fridge, export->up_ops,
+					     &fh_desc, bl->owner, &bl->lock,
+					     NULL, NULL);
+	gsh_free(bl, MEM_COMP_FSAL);
+	if (FSAL_IS_ERROR(status)) {
+		LogMajor(COMPONENT_FSAL_UP, "up/grant: cannot queue it:  %s",
+			 msg_fsal_err(status.major));
+		return -ENOENT;
+	}
+	return 0;
+}
+
+/**
  * @brief A lock or delegation event from librgw (FSIO_LOCKING_DESIGN.md
  * §7.6)
  *
@@ -118,7 +164,8 @@ void rgw_fs_invalidate(void *handle, struct rgw_fh_hk fh_hk)
  * delegation this gateway granted on the file;  ganesha recalls the
  * file's delegations from their clients, queued, as librgw asks.  The
  * client's DELEGRETURN, or ganesha's revoke, returns it through
- * lease_op2.  GRANT:  no lock is queued yet.
+ * lease_op2.  GRANT, AVAILABLE:  a blocking lock lock_op2 queued, granted
+ * (NLM) or grantable (NFSv4, which asks again).
  *
  * @param[in] arg The export registered, the stacked export over ours
  * @param[in] ev  The event
@@ -134,12 +181,15 @@ int rgw_fs_lock_event(void *arg, const struct rgw_lock_event *ev)
 					.len = sizeof(struct rgw_fh_hk) };
 	fsal_status_t status;
 
-	if (ev->event != RGW_LOCK_EVENT_RECALL)
-		return -ENOENT;
 	if (!export || !export->up_ops) {
-		LogMajor(COMPONENT_FSAL_UP, "up/recall: no export or up ops");
+		LogMajor(COMPONENT_FSAL_UP, "up/lock event: no export or up ops");
 		return -ENOENT;
 	}
+	if (ev->event == RGW_LOCK_EVENT_GRANT ||
+	    ev->event == RGW_LOCK_EVENT_AVAILABLE)
+		return rgw_lock_granted(export, ev);
+	if (ev->event != RGW_LOCK_EVENT_RECALL)
+		return -ENOENT;
 	LogDebug(COMPONENT_FSAL_UP,
 		 "up/recall: client %" PRIu64 "'s delegation on fh_hk %" PRIu64
 		 ":%" PRIu64,

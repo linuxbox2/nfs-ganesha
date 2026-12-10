@@ -541,6 +541,11 @@ static fsal_status_t rgw_close_func(struct fsal_obj_handle *obj_hdl,
 	if (fsal_fd->fd_type == FSAL_FD_STATE) {
 		int rc = rgw_close2(my_fd->fd, RGW_CLOSE_FLAG_NONE);
 
+		/* librgw delivers no GRANT for this fd after its close */
+		rgw_drop_blocked_locks(
+			container_of(obj_hdl, struct rgw_handle, handle)->export,
+			my_fd->fd);
+
 		if (rc < 0)
 			status = rgw2fsal_error(rc);
 	}
@@ -1604,6 +1609,288 @@ out:
 }
 
 /**
+ * @brief librgw's lock owner, from ganesha's (FSIO_LOCKING_DESIGN.md §7.1)
+ *
+ * A v4 lock or open owner:  its clientid and owner bytes, the client's
+ * long-form identity as reclaim;  an NLM owner:  its svid and owner
+ * bytes, the caller name as client.  The pointers are ganesha's, copied
+ * by librgw during the call.
+ *
+ * @return false for an owner librgw takes no lock for (9P)
+ */
+static bool rgw_lock_owner_of(state_owner_t *so, struct rgw_lock_owner *lo)
+{
+	nfs_client_id_t *client;
+
+	memset(lo, 0, sizeof(*lo));
+	switch (so->so_type) {
+	case STATE_LOCK_OWNER_NFSV4:
+		lo->owner_type = RGW_LOCK_OWNER_NFS4_LOCK;
+		break;
+	case STATE_OPEN_OWNER_NFSV4:
+		lo->owner_type = RGW_LOCK_OWNER_NFS4_OPEN;
+		break;
+#ifdef _USE_NLM
+	case STATE_LOCK_OWNER_NLM: {
+		state_nlm_client_t *nc = so->so_owner.so_nlm_owner.so_client;
+
+		lo->owner_type = RGW_LOCK_OWNER_NLM;
+		lo->owner_id = (uint32_t)so->so_owner.so_nlm_owner.so_nlm_svid;
+		lo->owner_len = so->so_owner_len;
+		lo->owner = so->so_owner_val;
+		if (nc != NULL) {
+			lo->client_len = nc->slc_nlm_caller_name_len;
+			lo->client = nc->slc_nlm_caller_name;
+		}
+		return true;
+	}
+#endif
+	default:
+		return false;
+	}
+	client = so->so_owner.so_nfs4_owner.so_clientrec;
+	lo->client_id = so->so_owner.so_nfs4_owner.so_clientid;
+	lo->owner_len = so->so_owner_len;
+	lo->owner = so->so_owner_val;
+	if (client != NULL && client->cid_client_record != NULL) {
+		lo->reclaim_len = client->cid_client_record->cr_client_val_len;
+		lo->reclaim = client->cid_client_record->cr_client_val;
+	}
+	return true;
+}
+
+/* bl taken off the export's list, if it is still there:  true when it
+ * was, and the caller frees it.  Compares the pointer only:  bl may be
+ * freed already (its GRANT took it) */
+static bool rgw_take_blocked(struct rgw_export *export,
+			     struct rgw_blocked_lock *bl)
+{
+	struct glist_head *glist;
+	bool found = false;
+
+	PTHREAD_MUTEX_lock(&export->blocked_mtx);
+	glist_for_each(glist, &export->blocked_locks) {
+		if (glist_entry(glist, struct rgw_blocked_lock, list) == bl) {
+			glist_del(glist);
+			found = true;
+			break;
+		}
+	}
+	PTHREAD_MUTEX_unlock(&export->blocked_mtx);
+	return found;
+}
+
+/* the blocked lock owner waits for on fd, over lock's range, if any */
+static struct rgw_blocked_lock *rgw_find_blocked(struct rgw_export *export,
+						 rgw_open_fd fd, void *owner,
+						 const fsal_lock_param_t *lock)
+{
+	struct glist_head *glist;
+	struct rgw_blocked_lock *found = NULL;
+
+	PTHREAD_MUTEX_lock(&export->blocked_mtx);
+	glist_for_each(glist, &export->blocked_locks) {
+		struct rgw_blocked_lock *bl =
+			glist_entry(glist, struct rgw_blocked_lock, list);
+
+		if (bl->fd == fd && bl->owner == owner &&
+		    bl->lock.lock_start == lock->lock_start &&
+		    bl->lock.lock_length == lock->lock_length) {
+			found = bl;
+			break;
+		}
+	}
+	PTHREAD_MUTEX_unlock(&export->blocked_mtx);
+	return found;
+}
+
+void rgw_drop_blocked_locks(struct rgw_export *export, rgw_open_fd fd)
+{
+	struct glist_head *glist, *glistn;
+
+	PTHREAD_MUTEX_lock(&export->blocked_mtx);
+	glist_for_each_safe(glist, glistn, &export->blocked_locks) {
+		struct rgw_blocked_lock *bl =
+			glist_entry(glist, struct rgw_blocked_lock, list);
+
+		if (bl->fd == fd) {
+			glist_del(glist);
+			gsh_free(bl, MEM_COMP_FSAL);
+		}
+	}
+	PTHREAD_MUTEX_unlock(&export->blocked_mtx);
+}
+
+/**
+ * @brief A byte-range lock through librgw (FSIO_LOCKING_DESIGN.md §7.2,
+ * §8)
+ *
+ * On the open the lock comes under:  the lock state's open, or for NLM,
+ * or a LOCKT without state, the global open.  A blocking lock librgw
+ * queues returns ERR_FSAL_BLOCKED.  NLM's is granted:  its GRANT event
+ * (rgw_fs_lock_event) goes to ganesha's lock_grant, and ganesha's CANCEL
+ * removes it, or releases it once granted.  NFSv4's is polled:  queued
+ * RGW_LOCK_NOTIFY, it is granted nothing;  its AVAILABLE event goes to
+ * ganesha's lock_avail, the client asks again, and a client that does
+ * not lets its turn go (ganesha's CANCEL then has nothing to release).
+ * librgw's -EAGAIN is a conflict (ERR_FSAL_DELAY, as ganesha's lock path
+ * reads it);  -EBUSY, no coordinator yet, is ERR_FSAL_TRYLATER:  the
+ * client retries.
+ *
+ * @return FSAL status.
+ */
+static fsal_status_t rgw_fsal_lock_op2(struct fsal_obj_handle *obj_hdl,
+				       struct state_t *state, void *owner,
+				       fsal_lock_op_t lock_op,
+				       fsal_lock_param_t *request_lock,
+				       fsal_lock_param_t *conflicting_lock)
+{
+	struct rgw_handle *handle =
+		container_of(obj_hdl, struct rgw_handle, handle);
+	struct rgw_export *export =
+		container_of(op_ctx->fsal_export, struct rgw_export, export);
+	/* the blocked locks' list:  the handle's export's, as its close's */
+	struct rgw_export *bexport = handle->export;
+	struct rgw_fd temp_fd = { FSAL_FD_INIT, NULL };
+	struct fsal_fd *out_fd;
+	struct rgw_lock_owner lo;
+	struct rgw_lock_conflict c = { 0 };
+	struct rgw_blocked_lock *bl = NULL;
+	fsal_status_t status, status2;
+	fsal_openflags_t openflags = FSAL_O_ANY;
+	bool bypass = false;
+	uint32_t op, type, flags = RGW_LOCK_FLAG_NONE;
+	bool polled;
+	rgw_open_fd fd;
+	int rc;
+
+	if (owner == NULL || !rgw_lock_owner_of(owner, &lo) ||
+	    request_lock->lock_sle_type != FSAL_POSIX_LOCK)
+		return fsalstat(ERR_FSAL_NOTSUPP, 0);
+	if (lock_op != FSAL_OP_LOCKT && state == NULL)
+		return fsalstat(ERR_FSAL_INVAL, 0);
+	/* NFSv4's blocking locks are polled, NLM's granted */
+	polled = ((state_owner_t *)owner)->so_type == STATE_LOCK_OWNER_NFSV4;
+
+	type = request_lock->lock_type == FSAL_LOCK_W ? RGW_LOCK_WRITE
+						       : RGW_LOCK_READ;
+	switch (lock_op) {
+	case FSAL_OP_LOCKT:
+		/* we may end up on the global open:  no deny mode fails it */
+		op = RGW_LOCK_OP_TEST;
+		bypass = true;
+		break;
+	case FSAL_OP_LOCKB:
+		flags |= RGW_LOCK_WAIT | (polled ? RGW_LOCK_NOTIFY : 0);
+		/* fall through */
+	case FSAL_OP_LOCK:
+		op = RGW_LOCK_OP_LOCK;
+		openflags = type == RGW_LOCK_WRITE ? FSAL_O_WRITE : FSAL_O_READ;
+		break;
+	case FSAL_OP_UNLOCK:
+		op = RGW_LOCK_OP_UNLOCK;
+		break;
+	case FSAL_OP_CANCEL:
+		op = RGW_LOCK_OP_CANCEL;
+		if (polled)
+			flags |= RGW_LOCK_NOTIFY;
+		break;
+	default:
+		return fsalstat(ERR_FSAL_NOTSUPP, 0);
+	}
+	/* ganesha's length 0:  to end of file */
+	if (request_lock->lock_length == 0)
+		flags |= RGW_LOCK_TO_EOF;
+
+	status = fsal_start_io(&out_fd, obj_hdl, &handle->fd.fsal_fd,
+			       &temp_fd.fsal_fd, state, openflags, true, NULL,
+			       bypass, &handle->share);
+	if (FSAL_IS_ERROR(status)) {
+		LogDebug(COMPONENT_FSAL, "fsal_start_io failed returning %s",
+			 fsal_err_txt(status));
+		return status;
+	}
+	fd = container_of(out_fd, struct rgw_fd, fsal_fd)->fd;
+
+	if (flags & RGW_LOCK_WAIT) {
+		/* listed before it is queued:  its GRANT may come at once */
+		bl = gsh_calloc(1, sizeof(*bl), MEM_COMP_FSAL);
+		bl->export = bexport;
+		bl->fd = fd;
+		bl->owner = owner;
+		bl->lock = *request_lock;
+		bl->fh_hk = handle->rgw_fh->fh_hk;
+		PTHREAD_MUTEX_lock(&bexport->blocked_mtx);
+		glist_add_tail(&bexport->blocked_locks, &bl->list);
+		PTHREAD_MUTEX_unlock(&bexport->blocked_mtx);
+	} else if (op == RGW_LOCK_OP_CANCEL) {
+		bl = rgw_find_blocked(bexport, fd, owner, request_lock);
+		if (bl == NULL && polled) {
+			/* told available already (AVAILABLE took the cookie):
+			 * nothing was granted, nothing to release */
+			status = fsalstat(ERR_FSAL_NO_ERROR, 0);
+			goto out;
+		}
+		if (bl == NULL) {
+			/* granted already (its GRANT took the cookie):  the
+			 * range released */
+			op = RGW_LOCK_OP_UNLOCK;
+		}
+	}
+
+	rc = rgw_lock(export->rgw_fs, handle->rgw_fh, fd, &lo, op, type,
+		      request_lock->lock_start, request_lock->lock_length, &c,
+		      bl, flags);
+	LogFullDebug(COMPONENT_FSAL,
+		     "rgw_lock op %" PRIu32 " type %" PRIu32 " [%" PRIu64
+		     ", +%" PRIu64 ") on %p:  %d",
+		     op, type, request_lock->lock_start,
+		     request_lock->lock_length, obj_hdl, rc);
+
+	if (bl != NULL && rc != -EINPROGRESS && rgw_take_blocked(bexport, bl))
+		gsh_free(bl, MEM_COMP_FSAL);
+
+	if (rc == 0) {
+		status = fsalstat(ERR_FSAL_NO_ERROR, 0);
+		if (conflicting_lock != NULL) {
+			conflicting_lock->lock_type = FSAL_NO_LOCK;
+			conflicting_lock->lock_start = 0;
+			conflicting_lock->lock_length = 0;
+		}
+	} else if (rc == -EINPROGRESS) {
+		status = fsalstat(ERR_FSAL_BLOCKED, 0);
+	} else if (rc == -EAGAIN) {
+		status = fsalstat(ERR_FSAL_DELAY, EAGAIN);
+		if (conflicting_lock != NULL) {
+			conflicting_lock->lock_type = c.type == RGW_LOCK_WRITE
+							      ? FSAL_LOCK_W
+							      : FSAL_LOCK_R;
+			conflicting_lock->lock_start = c.offset;
+			conflicting_lock->lock_length =
+				(c.flags & RGW_LOCK_CONFLICT_TO_EOF) ? 0
+								     : c.length;
+		}
+	} else if (rc == -EBUSY) {
+		status = fsalstat(ERR_FSAL_TRYLATER, EBUSY);
+	} else if (rc == -ENOLCK) {
+		status = fsalstat(ERR_FSAL_NOMEM, ENOLCK);
+	} else {
+		status = rgw2fsal_error(rc);
+	}
+
+out:
+	status2 = fsal_complete_io(obj_hdl, out_fd);
+	LogFullDebug(COMPONENT_FSAL, "fsal_complete_io returned %s",
+		     fsal_err_txt(status2));
+	if (state == NULL) {
+		/* the temporary share reservation of a LOCKT without state */
+		update_share_counters_locked(obj_hdl, &handle->share, openflags,
+					     FSAL_O_CLOSED);
+	}
+	return status;
+}
+
+/**
  * @brief Close the global FD for a file
  *
  * Ganesha's close of the global open.  librgw owns that open and
@@ -2125,6 +2412,7 @@ void handle_ops_init(struct fsal_obj_ops *ops)
 	ops->setattr2 = rgw_fsal_setattr2;
 	ops->close2 = rgw_fsal_close2;
 	ops->lease_op2 = rgw_fsal_lease_op2;
+	ops->lock_op2 = rgw_fsal_lock_op2;
 	ops->reopen_func = rgw_reopen_func;
 	ops->close_func = rgw_close_func;
 	ops->access_restriction = rgw_fsal_access_restriction;

@@ -85,7 +85,29 @@ struct rgw_export {
 	char *rgw_access_key_id;
 	char *rgw_secret_access_key;
 	uint32_t fsio_delivery; /*< RGW_FSIO_DELIVERY_*, FSIO_Delivery */
+	/** FSIO_LOCKING_DESIGN.md §7.2:  the blocking locks queued in
+	 *  librgw, each the cookie rgw_lock carries;  under blocked_mtx */
+	pthread_mutex_t blocked_mtx;
+	struct glist_head blocked_locks;
 };
+
+/**
+ * A blocking lock queued in librgw:  its rgw_lock cookie.  Off the
+ * export's list at its GRANT, which ganesha's lock_grant then takes, or
+ * at its CANCEL, or when its fd closes;  freed by whoever takes it off.
+ * owner is ganesha's state_owner_t, held by its blocked lock entry.
+ */
+struct rgw_blocked_lock {
+	struct glist_head list;
+	struct rgw_export *export;
+	rgw_open_fd fd;
+	void *owner;
+	fsal_lock_param_t lock;
+	struct rgw_fh_hk fh_hk;
+};
+
+/* the export's blocked locks on fd, dropped:  its close leaves no GRANT */
+void rgw_drop_blocked_locks(struct rgw_export *export, rgw_open_fd fd);
 
 /**
  * A librgw open in ganesha's fd model, which FSAL_RGW declares
