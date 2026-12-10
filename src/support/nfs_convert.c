@@ -743,6 +743,7 @@ nfsstat4 nfs4_Errno_verbose(fsal_status_t status, const char *where)
 		break;
 
 	case ERR_FSAL_DELAY:
+	case ERR_FSAL_TRYLATER:
 		nfserror = NFS4ERR_DELAY;
 		break;
 
@@ -933,6 +934,7 @@ nfsstat3 nfs3_Errno_verbose(fsal_status_t status, const char *where)
 		break;
 
 	case ERR_FSAL_DELAY:
+	case ERR_FSAL_TRYLATER:
 	case ERR_FSAL_SHARE_DENIED:
 	case ERR_FSAL_LOCKED:
 		nfserror = NFS3ERR_JUKEBOX;

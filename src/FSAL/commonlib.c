@@ -331,6 +331,8 @@ const char *msg_fsal_err(fsal_errors_t fsal_err)
 		return "Locked";
 	case ERR_FSAL_TIMEOUT:
 		return "Timeout";
+	case ERR_FSAL_TRYLATER:
+		return "Retry later";
 	case ERR_FSAL_FILE_OPEN:
 		return "File Open";
 	case ERR_FSAL_UNION_NOTSUPP:

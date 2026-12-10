@@ -261,6 +261,9 @@ state_status_t state_error_convert(fsal_status_t fsal_status)
 	case ERR_FSAL_BLOCKED:
 		return STATE_LOCK_BLOCKED;
 
+	case ERR_FSAL_TRYLATER:
+		return STATE_FSAL_DELAY;
+
 	case ERR_FSAL_IN_GRACE:
 		return STATE_IN_GRACE;
 

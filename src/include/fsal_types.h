@@ -795,6 +795,11 @@ typedef enum fsal_errors_t {
 	ERR_FSAL_INTERRUPT = 20013,
 	ERR_FSAL_BLOCKED = 20014,
 	ERR_FSAL_TIMEOUT = 20015,
+	/* nothing is wrong:  retry the call later (a backend momentarily
+	 * unable to answer).  Unlike ERR_FSAL_DELAY, which the lock path
+	 * reads as a conflict (fcntl's EAGAIN), it is a retry on every
+	 * path:  NFS4ERR_DELAY, NFS3ERR_JUKEBOX, NLM4_DENIED_GRACE_PERIOD */
+	ERR_FSAL_TRYLATER = 20016,
 	ERR_FSAL_FILE_OPEN = 10046,
 	ERR_FSAL_UNION_NOTSUPP = 10090,
 	ERR_FSAL_IN_GRACE = 10095,

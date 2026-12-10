@@ -220,6 +220,7 @@ bool nfs_RetryableError(fsal_errors_t fsal_errors)
 		break;
 
 	case ERR_FSAL_DELAY:
+	case ERR_FSAL_TRYLATER:
 		if (nfs_param.core_param.drop_delay_errors) {
 			/* Drop the request */
 			return true;

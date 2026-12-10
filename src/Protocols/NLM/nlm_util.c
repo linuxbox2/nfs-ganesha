@@ -588,6 +588,8 @@ nlm4_stats nlm_convert_state_error(state_status_t status)
 	case STATE_LOCK_BLOCKED:
 		return NLM4_BLOCKED;
 	case STATE_GRACE_PERIOD:
+	case STATE_FSAL_DELAY:
+		/* NLM's retry:  the client asks again */
 		return NLM4_DENIED_GRACE_PERIOD;
 	case STATE_LOCK_DEADLOCK:
 		return NLM4_DEADLCK;
