@@ -45,9 +45,9 @@
 #include <include/rados/librgw.h>
 #include <include/rados/rgw_file.h>
 
-#if (!GSH_CHECK_VERSION(1, 4, 1, LIBRGW_FILE_VER_MAJOR, LIBRGW_FILE_VER_MINOR, \
+#if (!GSH_CHECK_VERSION(1, 8, 0, LIBRGW_FILE_VER_MAJOR, LIBRGW_FILE_VER_MINOR, \
 			LIBRGW_FILE_VER_EXTRA))
-#error rados/rgw_file.h version unsupported (require >= 1.4.1)
+#error rados/rgw_file.h version unsupported (require >= 1.8.0)
 #endif
 
 /**

@@ -63,8 +63,13 @@ fsal_status_t rgw2fsal_error(const int rgw_errorcode)
 		break;
 
 	case RGW_ERR_SHARE_DENIED:
-		/* another gateway's share deny (librgw 1.7) */
+		/* another gateway's share deny */
 		status.major = ERR_FSAL_SHARE_DENIED;
+		break;
+
+	case RGW_ERR_LOCKED:
+		/* a mandatory lock conflicts with the I/O or size change */
+		status.major = ERR_FSAL_LOCKED;
 		break;
 
 	case EPERM:
