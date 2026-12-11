@@ -460,6 +460,8 @@ static int rgw_posix_flags(fsal_openflags_t openflags, bool global)
 	return posix_flags;
 }
 
+static bool rgw_state_owner_of(state_owner_t *so, struct rgw_state_owner *lo);
+
 /**
  * @brief Open or reopen an fd (ganesha's fd model)
  *
@@ -502,12 +504,23 @@ static fsal_status_t rgw_reopen_func(struct fsal_obj_handle *obj_hdl,
 		rc = rgw_reopen2(my_fd->fd, posix_flags,
 				 rgw_deny_flags(openflags));
 	} else {
+		/* the state's open owner:  its share denies are kept
+		 * under its client (§7.5) */
+		struct state_t *state =
+			&container_of(my_fd, struct rgw_state_fd, rgw_fd)->state;
+		struct rgw_state_owner lo;
+		struct rgw_open_args args;
+
+		memset(&args, 0, sizeof(args));
+		if (state->state_owner &&
+		    rgw_state_owner_of(state->state_owner, &lo))
+			args.owner = &lo;
 		if (my_fd->fd != NULL) {
 			/* closed:  a new record */
 			(void)rgw_release2(my_fd->fd, RGW_RELEASE_FLAG_NONE);
 			my_fd->fd = NULL;
 		}
-		rc = rgw_open2(export->rgw_fs, handle->rgw_fh, &my_fd->fd, NULL,
+		rc = rgw_open2(export->rgw_fs, handle->rgw_fh, &my_fd->fd, &args,
 			       posix_flags, rgw_deny_flags(openflags));
 	}
 	if (rc < 0)
@@ -960,6 +973,7 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 	const uint32_t oflags = state ? rgw_deny_flags(openflags)
 				      : RGW_OPEN_FLAG_V3;
 	struct rgw_open_args args;
+	struct rgw_state_owner lo;
 	struct fsal_attrlist verifier_attr;
 	struct stat st_in, st;
 	uint64_t change = 0;
@@ -984,6 +998,11 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 	memset(&st, 0, sizeof(st));
 	args.attrs_out = &st;
 	args.change_out = &change;
+	/* a state's open owner:  its share denies are kept under its
+	 * client (§7.5) */
+	if (state && state->state_owner &&
+	    rgw_state_owner_of(state->state_owner, &lo))
+		args.owner = &lo;
 
 	if (name && createmode == FSAL_NO_CREATE) {
 		/* librgw has no open by name:  look it up, and open that */
