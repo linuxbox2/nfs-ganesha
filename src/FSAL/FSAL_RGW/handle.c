@@ -1540,7 +1540,7 @@ static fsal_status_t rgw_fsal_lease_op2(struct fsal_obj_handle *obj_hdl,
 	nfs_client_id_t *client;
 	struct rgw_fd *my_fd;
 	struct fsal_fd *fsal_fd;
-	struct rgw_lock_owner lo = { 0 };
+	struct rgw_state_owner lo = { 0 };
 	fsal_status_t status = { ERR_FSAL_NO_ERROR, 0 };
 	uint32_t type;
 	int rc;
@@ -1585,7 +1585,7 @@ static fsal_status_t rgw_fsal_lease_op2(struct fsal_obj_handle *obj_hdl,
 		insert_fd_lru(fsal_fd);
 	}
 
-	lo.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
+	lo.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
 	lo.client_id = client->cid_clientid;
 	if (client->cid_client_record != NULL) {
 		lo.reclaim_len = client->cid_client_record->cr_client_val_len;
@@ -1618,23 +1618,23 @@ out:
  *
  * @return false for an owner librgw takes no lock for (9P)
  */
-static bool rgw_lock_owner_of(state_owner_t *so, struct rgw_lock_owner *lo)
+static bool rgw_state_owner_of(state_owner_t *so, struct rgw_state_owner *lo)
 {
 	nfs_client_id_t *client;
 
 	memset(lo, 0, sizeof(*lo));
 	switch (so->so_type) {
 	case STATE_LOCK_OWNER_NFSV4:
-		lo->owner_type = RGW_LOCK_OWNER_NFS4_LOCK;
+		lo->owner_type = RGW_STATE_OWNER_NFS4_LOCK;
 		break;
 	case STATE_OPEN_OWNER_NFSV4:
-		lo->owner_type = RGW_LOCK_OWNER_NFS4_OPEN;
+		lo->owner_type = RGW_STATE_OWNER_NFS4_OPEN;
 		break;
 #ifdef _USE_NLM
 	case STATE_LOCK_OWNER_NLM: {
 		state_nlm_client_t *nc = so->so_owner.so_nlm_owner.so_client;
 
-		lo->owner_type = RGW_LOCK_OWNER_NLM;
+		lo->owner_type = RGW_STATE_OWNER_NLM;
 		lo->owner_id = (uint32_t)so->so_owner.so_nlm_owner.so_nlm_svid;
 		lo->owner_len = so->so_owner_len;
 		lo->owner = so->so_owner_val;
@@ -1753,7 +1753,7 @@ static fsal_status_t rgw_fsal_lock_op2(struct fsal_obj_handle *obj_hdl,
 	struct rgw_export *bexport = handle->export;
 	struct rgw_fd temp_fd = { FSAL_FD_INIT, NULL };
 	struct fsal_fd *out_fd;
-	struct rgw_lock_owner lo;
+	struct rgw_state_owner lo;
 	struct rgw_lock_conflict c = { 0 };
 	struct rgw_blocked_lock *bl = NULL;
 	fsal_status_t status, status2;
@@ -1764,7 +1764,7 @@ static fsal_status_t rgw_fsal_lock_op2(struct fsal_obj_handle *obj_hdl,
 	rgw_open_fd fd;
 	int rc;
 
-	if (owner == NULL || !rgw_lock_owner_of(owner, &lo) ||
+	if (owner == NULL || !rgw_state_owner_of(owner, &lo) ||
 	    request_lock->lock_sle_type != FSAL_POSIX_LOCK)
 		return fsalstat(ERR_FSAL_NOTSUPP, 0);
 	if (lock_op != FSAL_OP_LOCKT && state == NULL)
