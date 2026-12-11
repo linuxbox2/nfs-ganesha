@@ -1055,6 +1055,16 @@ static void open4_ex(OPEN4args *arg, compound_data_t *data, OPEN4res *res_OPEN4,
 		*file_state = op_ctx->fsal_export->exp_ops.alloc_state(
 			op_ctx->fsal_export, STATE_TYPE_SHARE, NULL);
 
+		/* The open owner, as state_add_impl() sets it below, so that
+		 * fsal_open2 sees whose open this is (an FSAL keeping share
+		 * reservations under the client, FSAL_RGW).  No reference is
+		 * taken here or there:  the open holds its owner throughout,
+		 * and a failed open frees the state unadded.  (op_ctx->clientid
+		 * would not do:  v4.0 OPEN does not set it, and it lacks the
+		 * client's long-form identity.)
+		 */
+		(*file_state)->state_owner = owner;
+
 		/* Remember we allocated a new state */
 		*new_state = true;
 
