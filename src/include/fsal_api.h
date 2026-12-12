@@ -847,6 +847,18 @@ struct fsal_ops {
 					     char *nodeid);
 
 	/**
+ * @brief The server's grace period has ended.
+ *
+ * The other half of fsal_reclaim_client:  for an FSAL that keeps lock
+ * state of its own, whatever no client reclaimed during grace may now be
+ * dropped.  Called as grace ends, before non-reclaim requests are
+ * admitted.
+ *
+ * @param[in] fsal_hdl          FSAL module
+ */
+	void (*fsal_grace_ended)(struct fsal_module *const fsal_hdl);
+
+	/**
  * This function is used to register nfs service to its respective backend
  * monitoring services.
  */

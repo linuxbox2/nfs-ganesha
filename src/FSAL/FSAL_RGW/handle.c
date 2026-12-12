@@ -969,9 +969,14 @@ fsal_status_t rgw_fsal_open2(struct fsal_obj_handle *obj_hdl,
 	/* the file:  obj_hdl, or the one created */
 	struct rgw_handle *obj = handle;
 	struct rgw_file_handle *rgw_fh = handle->rgw_fh;
-	/* a state's open carries its share denies (§7.5);  the global none */
-	const uint32_t oflags = state ? rgw_deny_flags(openflags)
-				      : RGW_OPEN_FLAG_V3;
+	/* a state's open carries its share denies (§7.5), and a reclaim
+	 * rebinds them (§9);  the global none */
+	const uint32_t oflags =
+		state ? rgw_deny_flags(openflags) |
+				((openflags & FSAL_O_RECLAIM) ?
+					 RGW_OPEN_FLAG_RECLAIM :
+					 0)
+		      : RGW_OPEN_FLAG_V3;
 	struct rgw_open_args args;
 	struct rgw_state_owner lo;
 	struct fsal_attrlist verifier_attr;
@@ -1805,6 +1810,9 @@ static fsal_status_t rgw_fsal_lock_op2(struct fsal_obj_handle *obj_hdl,
 	case FSAL_OP_LOCK:
 		op = RGW_LOCK_OP_LOCK;
 		openflags = type == RGW_LOCK_WRITE ? FSAL_O_WRITE : FSAL_O_READ;
+		/* §9:  a lock held through this node's predecessor */
+		if (request_lock->lock_reclaim)
+			flags |= RGW_LOCK_RECLAIM;
 		break;
 	case FSAL_OP_UNLOCK:
 		op = RGW_LOCK_OP_UNLOCK;

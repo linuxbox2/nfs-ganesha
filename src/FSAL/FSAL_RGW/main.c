@@ -474,6 +474,25 @@ void rgw_fsal_release_library(struct fsal_module *fsal_hdl)
  * handle.
  */
 
+/**
+ * @brief The server's grace period has ended
+ *
+ * librgw drops the lock state of this node's predecessors that no client
+ * reclaimed (FSIO_LOCKING_DESIGN.md §9).  A predecessor librgw could not
+ * sweep is kept, for the next grace's end.
+ */
+static void rgw_fsal_grace_ended(struct fsal_module *fsal_hdl)
+{
+	int rc;
+
+	PTHREAD_MUTEX_lock(&init_mtx);
+	rc = RGWFSM.rgw ? rgw_grace_ended(RGWFSM.rgw, RGW_GRACE_FLAG_NONE) : 0;
+	PTHREAD_MUTEX_unlock(&init_mtx);
+	if (rc < 0)
+		LogCrit(COMPONENT_FSAL,
+			"RGW: dropping unreclaimed lock state failed: %d", rc);
+}
+
 MODULE_INIT void init(void)
 {
 	struct fsal_module *myself = &RGWFSM.fsal;
@@ -491,6 +510,7 @@ MODULE_INIT void init(void)
 
 	/* Set up module operations */
 	myself->m_ops.create_export = create_export;
+	myself->m_ops.fsal_grace_ended = rgw_fsal_grace_ended;
 	myself->m_ops.init_config = init_config;
 
 	/* Initialize the fsal_obj_handle ops for FSAL RGW */

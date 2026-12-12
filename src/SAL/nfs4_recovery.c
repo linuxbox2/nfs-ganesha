@@ -1406,9 +1406,29 @@ void nfs4_recovery_shutdown(void)
 /**
  * @brief Clean up recovery directory
  */
+/**
+ * @brief Tells each FSAL that grace has ended
+ */
+static void nfs_recovery_fsal_grace_ended(void)
+{
+	struct glist_head *mi = NULL;
+	struct glist_head *mn = NULL;
+
+	glist_for_each_safe(mi, mn, &fsal_list) {
+		struct fsal_module *m =
+			glist_entry(mi, struct fsal_module, fsals);
+		/* skip MDCACHE & PSEUDO FSALs */
+		if ((strcmp("MDCACHE", m->name) == 0) ||
+		    (strcmp("PSEUDO", m->name) == 0))
+			continue;
+		m->m_ops.fsal_grace_ended(m);
+	}
+}
+
 void nfs_end_grace(void)
 {
 	recovery_backend->end_grace();
+	nfs_recovery_fsal_grace_ended();
 }
 
 /**
