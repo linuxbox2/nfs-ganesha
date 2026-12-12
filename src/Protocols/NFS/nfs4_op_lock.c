@@ -571,6 +571,19 @@ check_seqid:
 		goto out;
 	}
 
+	/* RFC 8881 18.51.3:  once a client has sent a global
+	 * RECLAIM_COMPLETE, its reclaims return NFS4ERR_NO_GRACE, as OPEN's
+	 * CLAIM_PREVIOUS does;  whoever handles grace
+	 */
+	if (arg_LOCK4->reclaim && data->minorversion > 0 &&
+	    clientid->cid_cb.v41.cid_reclaim_complete) {
+		LogLock(COMPONENT_NFS_V4_LOCK, NIV_DEBUG,
+			"LOCK failed, reclaim after RECLAIM_COMPLETE", obj,
+			resp_owner, &lock_desc);
+		res_LOCK4->status = NFS4ERR_NO_GRACE;
+		goto out;
+	}
+
 	fsal_grace =
 		op_ctx->fsal_export->exp_ops.fs_supports(op_ctx->fsal_export,
 							 fso_grace_method);
