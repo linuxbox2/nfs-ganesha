@@ -37,6 +37,7 @@
 #include "fsal_api.h"
 #include "internal.h"
 #include "abstract_mem.h"
+#include "sal_functions.h"
 #include "nfs_exports.h"
 #include "export_mgr.h"
 
@@ -214,10 +215,11 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 			char *conf_path = NULL;
 			char *inst_name = NULL;
 			char *cluster = NULL;
+			char *node = NULL;
 
 			int argc = 1;
-			char *argv[5] = { "nfs-ganesha", NULL, NULL, NULL,
-					  NULL };
+			char *argv[6] = { "nfs-ganesha", NULL, NULL, NULL,
+					  NULL, NULL };
 			int clen;
 
 			if (RGWFSM.conf_path) {
@@ -254,6 +256,29 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 				++argc;
 			}
 
+			/* the node librgw's FSIO lock state is kept for across
+			 * restarts:  this server's recovery node id, unless
+			 * init_args names one */
+			if (!RGWFSM.init_args ||
+			    (!strstr(RGWFSM.init_args, "rgw-fsio-node-id") &&
+			     !strstr(RGWFSM.init_args, "rgw_fsio_node_id"))) {
+				char *nodeid = NULL;
+
+				if (nfs_recovery_get_nodeid(&nodeid) == 0 &&
+				    nodeid != NULL) {
+					clen = strlen(nodeid) + 20;
+					node = (char *)gsh_malloc(clen,
+								  MEM_COMP_FSAL);
+					(void)sprintf(node,
+						      "--rgw-fsio-node-id=%s",
+						      nodeid);
+					argv[argc] = node;
+					++argc;
+				}
+				gsh_free(nodeid, MEM_COMP_RECOVERY);
+			}
+
+			/* librgw splits the last argument on whitespace */
 			if (RGWFSM.init_args) {
 				argv[argc] = RGWFSM.init_args;
 				++argc;
@@ -269,6 +294,7 @@ static fsal_status_t create_export(struct fsal_module *module_in,
 			gsh_free(conf_path, MEM_COMP_FSAL);
 			gsh_free(inst_name, MEM_COMP_FSAL);
 			gsh_free(cluster, MEM_COMP_FSAL);
+			gsh_free(node, MEM_COMP_FSAL);
 		}
 		PTHREAD_MUTEX_unlock(&init_mtx);
 	}
