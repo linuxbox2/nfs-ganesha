@@ -275,6 +275,7 @@ bool nfs_RetryableError(fsal_errors_t fsal_errors)
 	case ERR_FSAL_BADNAME:
 	case ERR_FSAL_CROSS_JUNCTION:
 	case ERR_FSAL_IN_GRACE:
+	case ERR_FSAL_NO_GRACE:
 	case ERR_FSAL_BADHANDLE:
 	case ERR_FSAL_NO_DATA:
 	case ERR_FSAL_BLOCKED:

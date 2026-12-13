@@ -172,6 +172,8 @@ const char *state_err_str(state_status_t err)
 		return "STATE_BADHANDLE";
 	case STATE_BAD_RANGE:
 		return "STATE_BAD_RANGE";
+	case STATE_NO_GRACE:
+		return "STATE_NO_GRACE";
 	}
 	return "unknown";
 }
@@ -266,6 +268,9 @@ state_status_t state_error_convert(fsal_status_t fsal_status)
 
 	case ERR_FSAL_IN_GRACE:
 		return STATE_IN_GRACE;
+
+	case ERR_FSAL_NO_GRACE:
+		return STATE_NO_GRACE;
 
 	case ERR_FSAL_BADHANDLE:
 		return STATE_BADHANDLE;
@@ -483,6 +488,10 @@ nfsstat4 nfs4_Errno_state(state_status_t error)
 		nfserror = NFS4ERR_BAD_RANGE;
 		break;
 
+	case STATE_NO_GRACE:
+		nfserror = NFS4ERR_NO_GRACE;
+		break;
+
 	case STATE_INVALID_ARGUMENT:
 	case STATE_INCONSISTENT_ENTRY:
 	case STATE_HASH_TABLE_ERROR:
@@ -632,6 +641,10 @@ nfsstat3 nfs3_Errno_state(state_status_t error)
 
 	case STATE_IN_GRACE:
 		nfserror = NFS3ERR_JUKEBOX;
+		break;
+
+	case STATE_NO_GRACE:	/* NFSv3 reclaims nothing */
+		nfserror = NFS3ERR_INVAL;
 		break;
 
 	case STATE_BADHANDLE:

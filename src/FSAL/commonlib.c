@@ -343,6 +343,8 @@ const char *msg_fsal_err(fsal_errors_t fsal_err)
 		return "No Data";
 	case ERR_FSAL_NO_ACE:
 		return "No matching ACE";
+	case ERR_FSAL_NO_GRACE:
+		return "No grace for this reclaim";
 	case ERR_FSAL_BAD_RANGE:
 		return "Lock not in allowable range";
 	case ERR_FSAL_CROSS_JUNCTION:

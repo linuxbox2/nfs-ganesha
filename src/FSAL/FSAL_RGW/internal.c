@@ -72,6 +72,11 @@ fsal_status_t rgw2fsal_error(const int rgw_errorcode)
 		status.major = ERR_FSAL_LOCKED;
 		break;
 
+	case RGW_ERR_NO_GRACE:
+		/* a reclaim with nothing to rebind */
+		status.major = ERR_FSAL_NO_GRACE;
+		break;
+
 	case EPERM:
 		status.major = ERR_FSAL_PERM;
 		break;

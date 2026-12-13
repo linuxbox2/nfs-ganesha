@@ -1537,6 +1537,23 @@ fsal_status_t rgw_fsal_close2(struct fsal_obj_handle *obj_hdl,
 }
 
 /**
+ * @brief the client's reclaim key (FSIO_LOCKING_DESIGN.md §9):  ganesha's
+ * recovery tag, as its recovery records know the client;  without one, its
+ * co_ownerid
+ */
+static void rgw_reclaim_key_of(nfs_client_id_t *client,
+			       struct rgw_state_owner *lo)
+{
+	if (client->cid_recov_tag != NULL) {
+		lo->reclaim_len = strlen(client->cid_recov_tag);
+		lo->reclaim = client->cid_recov_tag;
+	} else if (client->cid_client_record != NULL) {
+		lo->reclaim_len = client->cid_client_record->cr_client_val_len;
+		lo->reclaim = client->cid_client_record->cr_client_val;
+	}
+}
+
+/**
  * @brief Grant or return a delegation (FSIO_LOCKING_DESIGN.md §7.4)
  *
  * The delegation state's own read open names the file to rgw_deleg, which
@@ -1611,10 +1628,7 @@ static fsal_status_t rgw_fsal_lease_op2(struct fsal_obj_handle *obj_hdl,
 
 	lo.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
 	lo.client_id = client->cid_clientid;
-	if (client->cid_client_record != NULL) {
-		lo.reclaim_len = client->cid_client_record->cr_client_val_len;
-		lo.reclaim = client->cid_client_record->cr_client_val;
-	}
+	rgw_reclaim_key_of(client, &lo);
 	rc = rgw_deleg(export->rgw_fs, handle->rgw_fh, my_fd->fd, &lo, type,
 		       RGW_DELEG_FLAG_NONE);
 	LogDebug(COMPONENT_FSAL,
@@ -1636,7 +1650,7 @@ out:
  * @brief librgw's lock owner, from ganesha's (FSIO_LOCKING_DESIGN.md §7.1)
  *
  * A v4 lock or open owner:  its clientid and owner bytes, the client's
- * long-form identity as reclaim;  an NLM owner:  its svid and owner
+ * reclaim key (rgw_reclaim_key_of);  an NLM owner:  its svid and owner
  * bytes, the caller name as client.  The pointers are ganesha's, copied
  * by librgw during the call.
  *
@@ -1676,10 +1690,8 @@ static bool rgw_state_owner_of(state_owner_t *so, struct rgw_state_owner *lo)
 	lo->client_id = so->so_owner.so_nfs4_owner.so_clientid;
 	lo->owner_len = so->so_owner_len;
 	lo->owner = so->so_owner_val;
-	if (client != NULL && client->cid_client_record != NULL) {
-		lo->reclaim_len = client->cid_client_record->cr_client_val_len;
-		lo->reclaim = client->cid_client_record->cr_client_val;
-	}
+	if (client != NULL)
+		rgw_reclaim_key_of(client, lo);
 	return true;
 }
 

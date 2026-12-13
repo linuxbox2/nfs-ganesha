@@ -61,6 +61,10 @@ struct rgw_fsal_module
 				   .symlink_support = false,
 				   .lock_support = true,
 				   .lock_support_async_block = true,
+				   /* librgw decides reclaims (FSIO locking
+				    * §9, R6):  a dead gateway's clients
+				    * reclaim at any gateway, in its window */
+				   .fsal_grace = true,
 				   .named_attr = true, /* XXX */
 				   .unique_handles = true,
 				   .acl_support = 0,

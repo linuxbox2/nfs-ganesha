@@ -580,6 +580,7 @@ nlm4_stats nlm_convert_state_error(state_status_t status)
 	case STATE_SUCCESS:
 		return NLM4_GRANTED;
 	case STATE_LOCK_CONFLICT:
+	case STATE_NO_GRACE:		/* a reclaim not honoured */
 		return NLM4_DENIED;
 	case STATE_SHARE_DENIED:
 		return NLM4_DENIED;

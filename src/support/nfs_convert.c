@@ -797,6 +797,10 @@ nfsstat4 nfs4_Errno_verbose(fsal_status_t status, const char *where)
 		nfserror = NFS4ERR_GRACE;
 		break;
 
+	case ERR_FSAL_NO_GRACE:
+		nfserror = NFS4ERR_NO_GRACE;
+		break;
+
 	case ERR_FSAL_BAD_RANGE:
 		nfserror = NFS4ERR_BAD_RANGE;
 		break;
@@ -981,6 +985,10 @@ nfsstat3 nfs3_Errno_verbose(fsal_status_t status, const char *where)
 
 	case ERR_FSAL_IN_GRACE:
 		nfserror = NFS3ERR_JUKEBOX;
+		break;
+
+	case ERR_FSAL_NO_GRACE:	/* NFSv3 reclaims nothing */
+		nfserror = NFS3ERR_INVAL;
 		break;
 
 	case ERR_FSAL_CROSS_JUNCTION:

@@ -808,6 +808,9 @@ typedef enum fsal_errors_t {
 	ERR_FSAL_BADNAME = 10098,
 	ERR_FSAL_NOXATTR = 10099,
 	ERR_FSAL_XATTR2BIG = 10100,
+	/* a reclaim the FSAL cannot honour (fso_grace_method):  nothing of
+	 * the client's left to reclaim (RFC 8881 15.1.9:  NFS4ERR_NO_GRACE) */
+	ERR_FSAL_NO_GRACE = 10101,
 } fsal_errors_t;
 
 /**
