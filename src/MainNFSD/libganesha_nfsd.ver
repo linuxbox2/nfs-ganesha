@@ -1,4 +1,6 @@
 { global:
+  _dec_nsm_client_ref;
+  _dec_state_owner_ref;
   ace_count;
   add_export_extension;
   add_to_export_callbacks;
@@ -41,6 +43,7 @@
   convert_ipv6_to_ipv4;
   create_log_facility;
   dec_nfs4_state_ref;
+  dec_nlm_client_ref;
   dec_nlm_state_ref;
   decode_fsid;
   def_pnfs_ds_ops;
@@ -87,6 +90,10 @@
   fsal_complete_fd_work;
   fsal_complete_io;
   fsal_statfs;
+  get_nlm_client;
+  get_nlm_owner;
+  get_nlm_state;
+  get_nsm_client;
   insert_fd_lru;
   bump_fd_lru;
   remove_fd_lru;
@@ -288,6 +295,8 @@
   sprint_sockip;
   start_fsals;
   state_err_str;
+  state_lock;
+  state_unlock;
   strlcpy;
   subfsal_commit;
   suspend_op_context;

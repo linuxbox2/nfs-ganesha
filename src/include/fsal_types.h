@@ -666,7 +666,7 @@ typedef enum enum_fsal_fsinfo_options {
 	fso_access_restriction,
 	fso_persistent_opens,
 	fso_nlm_retry,
-	fso_grace_reclaim_always,
+	fso_lock_ask_always,
 } fsal_fsinfo_options_t;
 
 /* The largest maxread and maxwrite value */
@@ -746,9 +746,8 @@ typedef struct fsal_staticfsinfo_t {
 			 *  ERR_FSAL_TRYLATER is one for the client to
 			 *  retry:  NLM4_DENIED_GRACE_PERIOD, and no reply
 			 *  to a lock reclaim.  Otherwise NLM4_FAILED */
-	bool grace_reclaim_always; /*< With fsal_grace, every lock reclaim
-				    *  goes to the FSAL, one our own lock
-				    *  list covers too */
+	bool lock_ask_always; /*< Every lock request goes to the FSAL, one
+			       *  our own lock list already grants too */
 	enum fsal_readdir_mode readdir_mode; /*< Supported readdir modes */
 } fsal_staticfsinfo_t;
 

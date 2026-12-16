@@ -521,3 +521,24 @@ target_link_libraries(test_access_restriction
 # no copy relocations, as test_xattr_access
 set_target_properties(test_access_restriction PROPERTIES COMPILE_FLAGS
   "${UNITTEST_CXX_FLAGS} -fPIC" LINK_FLAGS "-pie")
+
+
+set(test_lock_ask_always_SRCS
+  test_lock_ask_always.cc
+  )
+
+add_executable(test_lock_ask_always
+  ${test_lock_ask_always_SRCS})
+add_sanitizers(test_lock_ask_always)
+
+target_link_libraries(test_lock_ask_always
+  ganesha_nfsd
+  ${LIBTIRPC_LIBRARIES}
+  ${UNITTEST_LIBS}
+  ${LTTNG_LIBRARIES}
+  ${LTTNG_CTL_LIBRARIES}
+  ${GPERFTOOLS_LIBRARIES}
+  )
+# no copy relocations, as test_xattr_access
+set_target_properties(test_lock_ask_always PROPERTIES COMPILE_FLAGS
+  "${UNITTEST_CXX_FLAGS} -fPIC" LINK_FLAGS "-pie")

@@ -65,7 +65,7 @@ struct rgw_fsal_module
 				    * §9, R6):  a dead gateway's clients
 				    * reclaim at any gateway, in its window */
 				   .fsal_grace = true,
-				   .grace_reclaim_always = true,
+				   .lock_ask_always = true,
 				   .named_attr = true, /* XXX */
 				   .unique_handles = true,
 				   .acl_support = 0,

@@ -2811,16 +2811,13 @@ state_status_t state_lock(struct fsal_obj_handle *obj, state_owner_t *owner,
 	state_block_data_t *block_data;
 	bool lock_granted;
 	bool lock_cancel;
-	/* Whether a reclaim goes to the FSAL even where our own lock list
-	 * covers it. The lock may have moved since to another server sharing
-	 * the FSAL's lock state, so only the FSAL knows whether it is held.
+	/* Whether a lock goes to the FSAL even where the owner holds it
+	 * already in our own lock list. It may have moved since to another
+	 * server sharing the FSAL's lock state, and been released there, so
+	 * only the FSAL knows whether it is held.
 	 */
-	bool ask_fsal =
-		lock->lock_reclaim &&
-		fsal_export->exp_ops.fs_supports(fsal_export,
-						 fso_grace_method) &&
-		fsal_export->exp_ops.fs_supports(fsal_export,
-						 fso_grace_reclaim_always);
+	bool ask_fsal = fsal_export->exp_ops.fs_supports(fsal_export,
+							 fso_lock_ask_always);
 
 	LOCK__REQUEST_AUTO_TRACEPOINT(lock, obj, lock_request_start, TRACE_INFO,
 				      "lock request started");
@@ -2966,7 +2963,9 @@ recheck_for_conflicting_entries:
 			}
 		}
 
-		if (ask_fsal)
+		if (ask_fsal &&
+		    found_entry->sle_blocked == STATE_NON_BLOCKING &&
+		    !different_owners(found_entry->sle_owner, owner))
 			continue;
 
 		handle_contained_range_if_present(obj, owner, state, blocking,
