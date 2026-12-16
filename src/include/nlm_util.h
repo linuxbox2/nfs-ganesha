@@ -77,6 +77,11 @@ int nlm_process_share_parms(struct svc_req *req, nlm4_share *share,
 void nlm_process_conflict(nlm4_holder *nlm_holder, state_owner_t *holder,
 			  fsal_lock_param_t *conflict);
 
+/**
+ * @brief Whether the export's FSAL has NLM clients retry (fso_nlm_retry)
+ */
+bool nlm_fsal_retry(void);
+
 nlm4_stats nlm_convert_state_error(state_status_t status);
 
 state_status_t nlm_granted_callback(struct fsal_obj_handle *obj,

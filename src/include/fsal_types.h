@@ -665,6 +665,7 @@ typedef enum enum_fsal_fsinfo_options {
 	fso_preserve_unlinked,
 	fso_access_restriction,
 	fso_persistent_opens,
+	fso_nlm_retry,
 } fsal_fsinfo_options_t;
 
 /* The largest maxread and maxwrite value */
@@ -740,6 +741,10 @@ typedef struct fsal_staticfsinfo_t {
 				*  no temporary fds, no Close_Fast;  a
 				*  delegation's i/o without its open uses
 				*  the delegation's own fd */
+	bool nlm_retry; /*< An NLM call the FSAL fails with
+			 *  ERR_FSAL_TRYLATER is one for the client to
+			 *  retry:  NLM4_DENIED_GRACE_PERIOD, and no reply
+			 *  to a lock reclaim.  Otherwise NLM4_FAILED */
 	enum fsal_readdir_mode readdir_mode; /*< Supported readdir modes */
 } fsal_staticfsinfo_t;
 

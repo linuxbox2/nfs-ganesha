@@ -119,6 +119,8 @@ bool fsal_supports(struct fsal_staticfsinfo_t *info,
 		return !!info->access_restriction;
 	case fso_persistent_opens:
 		return !!info->persistent_opens;
+	case fso_nlm_retry:
+		return !!info->nlm_retry;
 	default:
 		return false; /* whatever I don't know about,
 				 * you can't do

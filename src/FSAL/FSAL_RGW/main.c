@@ -85,6 +85,8 @@ struct rgw_fsal_module
 				    * publishes:  no fd LRU, temporary fds or
 				    * Close_Fast */
 				   .persistent_opens = true,
+				   /* librgw's -EBUSY passes by itself */
+				   .nlm_retry = true,
 				   /* FSIO's overwrite access check */
 				   .access_restriction = true,
 #ifdef USE_FSAL_RGW_XATTRS

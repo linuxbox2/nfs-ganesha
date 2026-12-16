@@ -574,6 +574,12 @@ void nlm_process_conflict(nlm4_holder *nlm_holder, state_owner_t *holder,
 		dec_state_owner_ref(holder);
 }
 
+bool nlm_fsal_retry(void)
+{
+	return op_ctx->fsal_export->exp_ops.fs_supports(op_ctx->fsal_export,
+							fso_nlm_retry);
+}
+
 nlm4_stats nlm_convert_state_error(state_status_t status)
 {
 	switch (status) {
@@ -589,9 +595,11 @@ nlm4_stats nlm_convert_state_error(state_status_t status)
 	case STATE_LOCK_BLOCKED:
 		return NLM4_BLOCKED;
 	case STATE_GRACE_PERIOD:
+		return NLM4_DENIED_GRACE_PERIOD;
 	case STATE_FSAL_DELAY:
 		/* NLM's retry:  the client asks again */
-		return NLM4_DENIED_GRACE_PERIOD;
+		return nlm_fsal_retry() ? NLM4_DENIED_GRACE_PERIOD :
+					  NLM4_FAILED;
 	case STATE_LOCK_DEADLOCK:
 		return NLM4_DEADLCK;
 	case STATE_READ_ONLY_FS:

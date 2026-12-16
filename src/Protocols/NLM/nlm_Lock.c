@@ -160,6 +160,19 @@ int nlm4_Lock(nfs_arg_t *args, struct svc_req *req, nfs_res_t *res)
 	}
 	rc = NFS_REQ_OK;
 
+	if (arg->reclaim && state_status == STATE_FSAL_DELAY &&
+	    nlm_fsal_retry()) {
+		/* The FSAL asks for a retry.  NLM has no status for that
+		 * which a reclaiming client heeds:  Linux retries
+		 * NLM4_DENIED_GRACE_PERIOD for a new lock, but gives a lock
+		 * up when its reclaim is answered so.  Unanswered, the client
+		 * sends the reclaim again.
+		 */
+		LogDebug(COMPONENT_NLM,
+			 "NLM lock reclaim DROPPED, to be sent again");
+		rc = NFS_REQ_DROP;
+	}
+
 out_dec:
 	/* If we didn't block, release the block data. Note that
 	 * state_lock() would set pblock_data to NULL if the lock was
