@@ -121,6 +121,8 @@ bool fsal_supports(struct fsal_staticfsinfo_t *info,
 		return !!info->persistent_opens;
 	case fso_nlm_retry:
 		return !!info->nlm_retry;
+	case fso_grace_reclaim_always:
+		return !!info->grace_reclaim_always;
 	default:
 		return false; /* whatever I don't know about,
 				 * you can't do
